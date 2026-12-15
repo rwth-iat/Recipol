@@ -174,7 +174,7 @@ recipe execution starts.
 
 ## Troubleshooting
 - **Schema validation fails**: Confirm `Schemas/AllSchemas.xsd` matches the B2MML/BatchML version of the recipe to be executed. Update the schema bundle if needed.
-- **OPC UA writes rejected**: Verify the namespace index retrieved by `getNamespaceId` matches the server configuration; adjust `Pea.ns` or hardcode `nsid` if your server uses a dynamic namespace order.
+- **OPC UA writes rejected**: Check the endpoint, namespace URI and node address in the selected MTP against the server. Recipe execution resolves each URI on its own connection and includes the endpoint and NodeId in communication errors.
 - **Missing parameter IDs**: Ensure the parameter IDs in your recipe align with those exposed by the MTP procedure. Values and units must be compatible with that procedure; the current execution path does not convert units or validate MTP limits.
 ## Current Status
 

@@ -37,6 +37,7 @@ from qfluentwidgets import (
 class ControlRunner(QObject):
     input_requested = pyqtSignal(str)
     finished = pyqtSignal()
+    succeeded = pyqtSignal()
     error = pyqtSignal(str)
     log_signal = pyqtSignal(str)
     exec_signal = pyqtSignal(str, str)
@@ -77,6 +78,7 @@ class ControlRunner(QObject):
                 recording_enabled=self._recording_enabled,
             )
             self._handle_log("[EXEC] Recipe execution completed successfully.")
+            self.succeeded.emit()
         except Exception as exc:
             self._handle_log(f"[EXEC] Recipe execution failed: {type(exc).__name__}: {exc}.")
             self.error.emit(traceback.format_exc())
@@ -442,7 +444,7 @@ class SFCMonitor(QWidget):
         self._control_thread.started.connect(self._control_runner.run)
         self._control_runner.input_requested.connect(self._prompt_for_input)
         self._control_runner.error.connect(self._handle_control_error)
-        self._control_runner.finished.connect(self._on_exec_finished)
+        self._control_runner.succeeded.connect(self._highlight_end)
         self._control_runner.finished.connect(self._control_thread.quit)
         self._control_runner.finished.connect(self._control_runner.deleteLater)
         self._control_thread.finished.connect(self._control_thread.deleteLater)
@@ -669,9 +671,6 @@ class SFCMonitor(QWidget):
             return
         self._reset_node_styles()
         self._highlight_nodes(self._end_nodes)
-
-    def _on_exec_finished(self):
-        self._highlight_end()
 
     def _add_draggable_node_rect(self, rect: QRectF, pen: QPen, brush: QBrush) -> DraggableNodeItem:
         item = DraggableNodeItem(QRectF(0, 0, rect.width(), rect.height()))

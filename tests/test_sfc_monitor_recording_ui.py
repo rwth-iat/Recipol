@@ -150,8 +150,11 @@ def test_control_runner_forwards_recording_and_logs_success(monkeypatch):
     runner.log_signal.connect(logs.append)
     runner.error.connect(errors.append)
 
+    succeeded = []
+    runner.succeeded.connect(lambda: succeeded.append(True))
     runner.run()
 
+    assert succeeded == [True]
     assert len(calls) == 1
     assert calls[0]["mtp_files"] == ["module.aml"]
     assert calls[0]["recipe_files"] == ["recipe.xml"]
@@ -179,8 +182,11 @@ def test_control_runner_logs_failure_without_hiding_traceback(monkeypatch):
     runner.log_signal.connect(logs.append)
     runner.error.connect(errors.append)
 
+    succeeded = []
+    runner.succeeded.connect(lambda: succeeded.append(True))
     runner.run()
 
     assert logs == ["[EXEC] Recipe execution failed: RuntimeError: OPC UA unavailable."]
+    assert succeeded == []
     assert len(errors) == 1
     assert "RuntimeError: OPC UA unavailable" in errors[0]
