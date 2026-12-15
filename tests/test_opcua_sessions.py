@@ -31,7 +31,8 @@ class Clock:
 
 
 def module(url=URL, ns="urn:a"):
-    channels = ("StateAutOp", "SrcExtOp", "StateAutAct", "StateCur", "ProcedureExt", "CommandExt")
+    channels = ("StateAutOp", "SrcExtOp", "StateAutAct", "StateOpAct", "SrcExtAct", "StateCur",
+                "ProcedureExt", "ProcedureReq", "ProcedureCur", "CommandEn", "CommandExt")
     service = SimpleNamespace(name="Mixer", refid="mix", paramElem={k: {"ID": k} for k in channels})
     sensor = SimpleNamespace(name="Tank", paramElem={"V": {"ID": "Level"}})
     return SimpleNamespace(name="Module", url=url, ns=ns, nsid=999, servs=[service],
@@ -55,6 +56,11 @@ def transition(condition, pea):
 def plant(monkeypatch):
     clock = Clock()
     monkeypatch.setattr(control, "time", clock)
+    # A Start stays pending for one simulated scan. Retain the issue 9 process
+    # polling timeline, now driven by acknowledgement instead of a fixed delay.
+    monkeypatch.setattr(opc, "COMMAND_POLL_INTERVAL", 0.5)
+    pending = {}
+    states = {}
     sim = SimpleNamespace(clients=[], reads=[], writes=[], lookups=[], connect_error=None,
                           queues={}, write_error=None, hang_connect=False, disconnect_error=None, clock=clock,
                           indexes={(URL, "urn:a"): 2, (URL, "urn:b"): 5, (OTHER, "urn:a"): 7})
@@ -93,7 +99,13 @@ def plant(monkeypatch):
                 sim.reads.append((key, clock.now))
                 queue = sim.queues.get(key)
                 if queue is None:
-                    return 1 if node_id.endswith("StateAutAct") else 16
+                    channel = node_id.split(";s=")[1]
+                    if channel == "CommandExt":
+                        return pending.pop(key, 0)
+                    if channel == "StateCur":
+                        return states.get(key, 16)
+                    return {"StateAutAct": True, "StateOpAct": False, "SrcExtAct": True,
+                            "ProcedureReq": 1, "ProcedureCur": 1, "CommandEn": 2046}[channel]
                 value = queue.pop(0)
                 if isinstance(value, BaseException):
                     raise value
@@ -107,6 +119,13 @@ def plant(monkeypatch):
                 sim.writes.append((key, data.Value.Value))
                 if sim.write_error == node_id:
                     raise TimeoutError("write reply lost")
+                if node_id.endswith("CommandExt"):
+                    command = data.Value.Value
+                    if command == 4:
+                        pending[key] = command
+                    state_key = self.url, node_id.replace("CommandExt", "StateCur")
+                    # The default process completes within the acknowledgement scan.
+                    states[state_key] = {4: 131072, 2: 16, 8: 4, 1024: 131072}[command]
 
             return SimpleNamespace(read_value=read, read_data_type_as_variant_type=dtype,
                                    set_data_value=write)
@@ -136,9 +155,11 @@ def test_reuse_endpoints_namespaces_and_new_run(plant):
 def test_named_step_wait_reads_once_per_poll_on_its_own_endpoint(plant, target, code):
     a, b = module(), module(OTHER)
     key = URL, "ns=2;s=StateCur"
-    plant.queues[key] = [16, 64, 64, code]
+    plant.queues[key] = [16, 16, 64, 64, 64, code] + ([131072, 16] if target == "Completed" else [])
     control.main([step(a), step(b, "Other"), transition(f"Step Mix is {target}", b)], [a, b])
-    assert [t for k, t in plant.reads if k == key] == [0, 1, 1.5, 2]
+    # Entry, pre-Start, effect. Then one read per process poll, plus Reset checks.
+    reset_checks = [2, 2] if target == "Completed" else []
+    assert [t for k, t in plant.reads if k == key] == [0, 0, 0.5, 1, 1.5, 2] + reset_checks
     resets = [k for k, value in plant.writes if value == 2]
     assert resets == ([(URL, "ns=2;s=CommandExt")] if target == "Completed" else [])
 
@@ -152,7 +173,8 @@ def test_sensor_on_other_pea_polls_then_commands_active_service(plant, kind, sel
     a, b = module(), module(OTHER)
     sensor_key = OTHER, "ns=7;s=Level"
     plant.queues[sensor_key] = samples.copy()
-    plant.queues[URL, "ns=2;s=StateCur"] = [16, 64, 131072]
+    end = 4 if self_completing else 131072
+    plant.queues[URL, "ns=2;s=StateCur"] = [16, 16, 64, 64, 64, 64, end, end, 16]
     control.main([step(a, self_completing=self_completing),
                   transition(f"{kind} Tank {comparison} 5", b)], [a, b])
     assert [t for k, t in plant.reads if k == sensor_key] == [0.5, 1.0]
@@ -163,7 +185,7 @@ def test_sensor_on_other_pea_polls_then_commands_active_service(plant, kind, sel
 
 def test_process_wait_has_no_short_default_deadline(plant):
     pea = module()
-    plant.queues[URL, "ns=2;s=StateCur"] = [16] + [64] * 240 + [131072]
+    plant.queues[URL, "ns=2;s=StateCur"] = [16, 16, 64] + [64] * 240 + [131072, 131072, 16]
     control.main([step(pea), transition("Step Mix is Completed", pea)], [pea])
     assert plant.clock.now > 120
 
@@ -172,7 +194,7 @@ def test_process_wait_has_no_short_default_deadline(plant):
 def test_timeout_stops_before_reset_or_next_step(plant, monkeypatch, target, setting):
     pea = module()
     monkeypatch.setattr(opc, setting, 1.25)
-    plant.queues[URL, "ns=2;s=StateCur"] = [16, 64, 64, 64]
+    plant.queues[URL, "ns=2;s=StateCur"] = [16, 16, 64, 64, 64, 64]
     with pytest.raises(TimeoutError, match=r"Mix.+127.0.0.1.+ns=2;s=StateCur"):
         control.main([step(pea), transition(f"Step Mix is {target}", pea), step(pea)], [pea])
     assert plant.clock.pauses == [0.5, 0.5, 0.5, 0.25]
@@ -212,7 +234,7 @@ def test_failed_operation_never_replays_commands_and_closes_all(plant, monkeypat
 @pytest.mark.parametrize("state", [4, 512])
 def test_abnormal_state_during_completion_keeps_reset_choice_and_fails(plant, monkeypatch, state):
     pea = module()
-    plant.queues[URL, "ns=2;s=StateCur"] = [16, state]
+    plant.queues[URL, "ns=2;s=StateCur"] = [16, 16, 64, state]
     prompts = []
     monkeypatch.setattr("builtins.input", lambda prompt: prompts.append(prompt) or "n")
     with pytest.raises(RuntimeError, match="while waiting for Completed"):
@@ -239,6 +261,33 @@ def test_cleanup_failure_preserves_primary_error_and_closes_other_client(plant):
     with pytest.raises(ConnectionError, match="write reply lost"):
         control.main([step(a), step(b)], [a, b])
     assert len(plant.clients) == 2 and all(c.closed for c in plant.clients)
+
+
+def test_connection_lost_during_acknowledgement(plant):
+    # TC-08-20. The write may have succeeded. Neither replay it nor run the next step.
+    pea = module()
+    plant.queues[URL, "ns=2;s=CommandExt"] = [0, 0, 0, 4, ConnectionResetError("lost ack")]
+    with pytest.raises(ConnectionError, match="lost ack"):
+        control.main([step(pea), step(module(OTHER))], [pea])
+    assert [v for k, v in plant.writes if k[1].endswith("CommandExt")] == [4]
+    assert len(plant.clients) == 1
+    assert plant.clients[0].closed and plant.clients[0].loop.is_closed()
+
+
+def test_worker_shutdown_error_does_not_replace_command_error(plant, monkeypatch):
+    from asyncua.sync import ThreadLoop
+
+    stop = ThreadLoop.stop
+
+    def stop_with_error(loop):
+        stop(loop)
+        raise RuntimeError("secondary shutdown failure")
+
+    monkeypatch.setattr(ThreadLoop, "stop", stop_with_error)
+    plant.write_error = "ns=2;s=CommandExt"
+    with pytest.raises(ConnectionError, match="write reply lost"):
+        control.main([step(module())], [])
+    assert plant.clients[0].closed and plant.clients[0].loop.is_closed()
 
 
 def test_scoped_async_helpers_reuse_session_and_reject_wrong_loop(plant):
