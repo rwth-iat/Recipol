@@ -2,6 +2,7 @@ from datetime import datetime
 from enum import IntEnum
 import math
 import operator
+import re
 from asyncua import Client, ua
 import time
 from . import opcua_sessions as opc
@@ -539,6 +540,16 @@ _COMPARISONS = {">=": operator.ge, ">": operator.gt, "==": operator.eq,
                 "<=": operator.le, "<": operator.lt}
 
 
+def _sensor_threshold(sensor_name, value):
+    try:
+        threshold = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid threshold for sensor '{sensor_name}': {value!r}") from exc
+    if not math.isfinite(threshold):
+        raise ValueError(f"Invalid threshold for sensor '{sensor_name}': {value!r}")
+    return threshold
+
+
 def _sensor_transition(module, sensor_name, comparison, value, active_step):
     if active_step is None:
         raise ValueError(f"Sensor transition '{sensor_name}' requires an active service")
@@ -546,7 +557,7 @@ def _sensor_transition(module, sensor_name, comparison, value, active_step):
     address = _sensor_address(sensor)
     idx = opc.namespace(module.url, module.ns)
     compare = _COMPARISONS[comparison]
-    threshold = float(value)
+    threshold = _sensor_threshold(sensor_name, value)
 
     # The sensor can belong to a different PEA than the running service.
     owner = active_step["mtp"]
@@ -561,7 +572,10 @@ def _sensor_transition(module, sensor_name, comparison, value, active_step):
     self_completing = completing in ("true", "1")
 
     def reached():
-        matched = compare(opc.read(module.url, idx, address), threshold)
+        reading = opc.read(module.url, idx, address)
+        if type(reading) not in (int, float) or not math.isfinite(reading):
+            raise ValueError(f"Invalid reading for sensor '{sensor_name}' on '{module.name}': {reading!r}")
+        matched = compare(reading, threshold)
         state = svc.state()
         if state in (_State.Stopped, _State.Aborted, _State.Idle, _State.Resetting) or (
                 not self_completing and state in (_State.Completing, _State.Completed)):
@@ -615,7 +629,27 @@ def _service_key(step):
     return module.url, module.ns, _address(service, "StateCur")
 
 
+def _check_transitions(procedure):
+    """Reject compound conditions and invalid sensor thresholds before starting services."""
+    for item in procedure:
+        if isinstance(item, list):
+            _check_transitions(item)
+        elif not isinstance(item, dict):
+            element = item[0] if isinstance(item, tuple) else item
+            condition = element.cond or ""
+            if re.search(r"\b(?:AND|OR|NOT)\b", condition, re.IGNORECASE):
+                raise ValueError(f"Unsupported compound transition '{condition}'")
+            parts = condition.split(maxsplit=3)
+            if parts and parts[0] in ("Level", "Temp"):
+                if len(parts) != 4 or parts[2] not in _COMPARISONS:
+                    raise ValueError(f"Invalid sensor transition '{condition}'")
+                _sensor_threshold(parts[1], parts[3])
+
+
 def main(proc, mtps):
+    # Direct callers may supply an iterable without using build_execution_procedure.
+    proc = list(proc)
+    _check_transitions(proc)
     active_step = None
     started = {}
     with opc.communication_scope():
@@ -648,8 +682,6 @@ def main(proc, mtps):
                 _log(f"[EXEC] Transition {cond}")
                 if cond == "True":
                     continue
-                if any(token in cond for token in ("AND", "OR", "NOT")):
-                    raise ValueError(f"Unsupported compound transition '{cond}'")
                 parts = cond.split(maxsplit=3)
                 if parts[0] not in ("Level", "Temp", "Step"):
                     continue
@@ -734,6 +766,7 @@ def build_execution_procedure(recipe_files=None, mtp_files=None):
                 if isinstance(converted, dict) and converted.get("mtp"):
                     last_step_mtp = converted["mtp"]
 
+    _check_transitions(proc)  # Reject before run_from_files starts the recorder.
     return proc, mtps
 
 

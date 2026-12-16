@@ -2,32 +2,15 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from time import monotonic, sleep
-from types import SimpleNamespace
 
 import pytest
 
 sync = pytest.importorskip("asyncua.sync")
 from asyncua import ua
 
+from synthetic_data import Signal, write_module, write_recipe
 from src.backend import control, opcua_recording
 from src.backend import opcua_sessions as opc
-from src.backend.b2mmlparser import Element
-
-
-def _recipe(endpoint, namespace, nodes):
-    service = SimpleNamespace(name="Mixer", paramElem={k: {"ID": k} for k in nodes})
-    module = SimpleNamespace(name="Sim", ns=namespace, url=endpoint, getService=lambda _: service)
-    signal = SimpleNamespace(id="state", name="State", parameter_type="ProcessValueOut",
-                             paramElem={"V": {"ID": "StateCur", "Access": 1}})
-    procedure = SimpleNamespace(id="mix", procId=2, params=[signal], serviceId="mixer", compl=True)
-    steps = []
-    for name in ("First", "Second"):
-        step = Element("Step", name)
-        step.setName(name)
-        transition = Element("Transition", "done")
-        transition.cond = f"Step {name} is Completed"
-        steps.extend([dict(mtp=module, inst=procedure, bml=step, params=[]), (transition, module)])
-    return steps, [module]
 
 
 def _simulate(nodes, failure):
@@ -114,8 +97,14 @@ def test_service_execution_with_recording(tmp_path, monkeypatch, failure):
                 node.set_writable()
             nodes[key] = node
 
-        recipe = _recipe(endpoint, namespace, nodes)
-        monkeypatch.setattr(control, "build_execution_procedure", lambda **_: recipe)
+        module = write_module(
+            tmp_path, "Arc", [("Spin", 2, True, [Signal("State", node="StateCur")])],
+            endpoint=endpoint, namespace=namespace, channels=nodes,
+        )
+        recipe = write_recipe(tmp_path, [
+            ("First", "Spin", "Step First is Completed"),
+            ("Second", "Spin", "Step Second is Completed"),
+        ])
         recorder = opcua_recording.OpcUaRecordingManager
         output = tmp_path / "history.csv"
 
@@ -129,10 +118,10 @@ def test_service_execution_with_recording(tmp_path, monkeypatch, failure):
             simulation = pool.submit(_simulate, nodes, failure)
             if failure:
                 with pytest.raises(ConnectionError, match="BadCommunicationError"):
-                    control.run_from_files(logger=logs.append, recording_enabled=True)
+                    control.run_from_files([module], [recipe], logger=logs.append, recording_enabled=True)
                 assert not any("Running step 'Second'" in line for line in logs)
             else:
-                control.run_from_files(logger=logs.append, recording_enabled=True)
+                control.run_from_files([module], [recipe], logger=logs.append, recording_enabled=True)
             assert simulation.result(timeout=10) == ([] if failure else [2, 2])
 
         assert len(sessions) == 2  # one recipe client, one recorder

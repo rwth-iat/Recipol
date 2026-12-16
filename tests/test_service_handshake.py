@@ -4,12 +4,14 @@ from types import SimpleNamespace
 
 import pytest
 
+from synthetic_data import Signal, write_module, write_recipe
 from src.backend import control
 from src.backend import opcua_sessions as opc
 from src.backend.b2mmlparser import Element
 
 
 URL = "opc.tcp://127.0.0.1:4841"
+OTHER = "opc.tcp://127.0.0.1:49114/"
 IDLE, STARTING, EXECUTE, COMPLETED, RESETTING = 16, 8, 64, 131072, 32768
 CHANNELS = (
     "StateAutOp StateOpOp StateAutAct StateOpAct SrcExtOp SrcExtAct StateCur CommandEn "
@@ -423,3 +425,197 @@ def test_sensor_command_feedback(plant, flag, command, missing_ack):
         assert plant.commands == [("CommandExt", v) for v in (4, command, 2)]
         assert plant.writes[-1][2] >= plant.writes[-2][2] + 0.35
         assert plant.values["StateCur"] == IDLE
+
+
+def sensor_recipe(tmp_path, *, timed=True, remote=False, condition="Level Gauge >= 12"):
+    """Build the real execution plan. The sensor is never a service parameter."""
+    sensor = Signal("Gauge", node="Gauge.Reading")
+    modules = [write_module(
+        tmp_path, "Arc", [("Spin", 2, timed, [])], endpoint=URL, channels=CHANNELS,
+        sensors=[] if remote else [sensor],
+    )]
+    if remote:
+        modules.append(write_module(
+            tmp_path, "Echo", [], endpoint=OTHER, sensors=[sensor],
+        ))
+    recipe = write_recipe(tmp_path, [("Turn", "Spin", condition)])
+    return recipe, modules
+
+
+def simulate_sensor(monkeypatch, plant, samples, *, remote=False, blocked=0):
+    """Retain the last measurement and record when and where each sample was taken."""
+    reads = []
+    indexes = {(URL, "urn:example:Arc"): 2, (OTHER, "urn:example:Echo"): 7}
+
+    def read(opcurl, nsIndex, nodeAddress, context=None):
+        if nodeAddress == "Gauge.Reading":
+            assert (opcurl, nsIndex) == ((OTHER, 7) if remote else (URL, 2))
+            value = samples[min(len(reads), len(samples) - 1)]
+            reads.append((plant.now, plant.values["StateCur"], value))
+            if isinstance(value, Exception):
+                raise value
+            return value
+        value = plant.read(opcurl, nsIndex, nodeAddress)
+        return value & ~blocked if nodeAddress == "CommandEn" else value
+
+    monkeypatch.setattr(opc, "namespace", lambda url, ns: indexes[url, ns])
+    monkeypatch.setattr(opc, "read", read)
+    return reads
+
+
+@pytest.mark.parametrize("timed,command,terminal", [(True, 8, 4), (False, 1024, COMPLETED)])
+@pytest.mark.parametrize("samples", [[12], [7, 11, 13]])
+@pytest.mark.parametrize("remote", [False, True])
+def test_sensor_termination_from_execute(plant, tmp_path, monkeypatch, timed, command,
+                                         terminal, samples, remote):
+    recipe, modules = sensor_recipe(tmp_path, timed=timed, remote=remote)
+    plant.duration = 100
+    reads = simulate_sensor(monkeypatch, plant, samples, remote=remote)
+    control.run_from_files(modules, [recipe])
+
+    assert [(state, value) for _, state, value in reads] == [(EXECUTE, v) for v in samples]
+    assert plant.commands == [("CommandExt", c) for c in (4, command, 2)]
+    writes = [(t, state) for key, _, t, state in plant.writes if key == "CommandExt"]
+    assert writes[1] == (reads[-1][0], EXECUTE)
+    assert writes[2][1] == terminal
+    assert plant.history == [STARTING, EXECUTE, terminal, RESETTING, IDLE]
+
+
+def test_natural_completion_waits_for_later_sensor_reading(plant, tmp_path, monkeypatch):
+    recipe, modules = sensor_recipe(tmp_path, remote=True)
+    reads = simulate_sensor(monkeypatch, plant, [7, 9, 10, 12], remote=True)
+    control.run_from_files(modules, [recipe])
+
+    assert [(state, value) for _, state, value in reads] == [
+        (EXECUTE, 7), (EXECUTE, 9), (COMPLETED, 10), (COMPLETED, 12)
+    ]
+    assert plant.commands == [("CommandExt", 4), ("CommandExt", 2)]
+    assert plant.writes[-1][2:] == (reads[-1][0], COMPLETED)
+    assert plant.history == [STARTING, EXECUTE, COMPLETED, RESETTING, IDLE]
+
+
+def test_sensor_reached_while_completing_waits_for_completed(plant, tmp_path, monkeypatch):
+    recipe, modules = sensor_recipe(tmp_path)
+    plant.schedule(0.55, StateCur=65536, CommandEn=0)
+    reads = simulate_sensor(monkeypatch, plant, [7, 12])
+    control.run_from_files(modules, [recipe])
+
+    assert [state for _, state, _ in reads] == [EXECUTE, 65536]
+    assert plant.commands == [("CommandExt", 4), ("CommandExt", 2)]
+    assert plant.writes[-1][3] == COMPLETED
+    assert plant.history == [STARTING, EXECUTE, 65536, COMPLETED, RESETTING, IDLE]
+
+
+@pytest.mark.parametrize("timed", [True, False])
+def test_sensor_timeout_does_not_consume_completion(plant, tmp_path, monkeypatch, timed):
+    recipe, modules = sensor_recipe(tmp_path, timed=timed)
+    plant.duration = 0.7 if timed else 100
+    reads = simulate_sensor(monkeypatch, plant, [9])
+    monkeypatch.setattr(opc, "PROCESS_TIMEOUT", 2.0)
+    with pytest.raises(TimeoutError, match="Gauge"):
+        control.run_from_files(modules, [recipe])
+    assert len(reads) == 4
+    assert reads[-1][1] == (COMPLETED if timed else EXECUTE)
+    assert plant.commands == [("CommandExt", 4)]
+    assert plant.history == [STARTING, EXECUTE] + ([COMPLETED] if timed else [])
+
+
+@pytest.mark.parametrize("sample", [
+    None, "18", True, float("nan"), float("inf"), float("-inf"), ConnectionError("lost sensor"),
+])
+def test_bad_sensor_reading_stops_execution(plant, tmp_path, monkeypatch, sample):
+    recipe, modules = sensor_recipe(tmp_path, remote=True)
+    simulate_sensor(monkeypatch, plant, [7, sample], remote=True)
+    expected = ConnectionError if isinstance(sample, ConnectionError) else ValueError
+    with pytest.raises(expected, match="Gauge|lost sensor"):
+        control.run_from_files(modules, [recipe])
+    assert plant.commands == [("CommandExt", 4)]
+
+
+@pytest.mark.parametrize("timed,blocked,expected", [
+    (True, 8, [4]), (False, 1024, [4]), (True, 2, [4, 8]), (False, 2, [4, 1024]),
+])
+def test_sensor_interlock_does_not_skip_commands(plant, tmp_path, monkeypatch, timed,
+                                                 blocked, expected):
+    recipe, modules = sensor_recipe(tmp_path, timed=timed)
+    simulate_sensor(monkeypatch, plant, [12], blocked=blocked)
+    plant.duration = 100
+    monkeypatch.setattr(opc, "COMMAND_ENABLE_TIMEOUT", 0.4)
+    with pytest.raises(TimeoutError, match="CommandEn"):
+        control.run_from_files(modules, [recipe])
+    assert plant.commands == [("CommandExt", value) for value in expected]
+    terminal = [4 if timed else COMPLETED] if blocked == 2 else []
+    assert plant.history == [STARTING, EXECUTE] + terminal
+
+
+def test_sensor_reset_requires_ack_even_after_idle(plant, tmp_path, monkeypatch):
+    recipe, modules = sensor_recipe(tmp_path, timed=False)
+    simulate_sensor(monkeypatch, plant, [12])
+    plant.duration = 100
+
+    def write(opcurl, nsIndex, nodeAddress, value):
+        if nodeAddress == "CommandExt" and value == 2:
+            plant.ack = None
+        plant.write(opcurl, nsIndex, nodeAddress, value)
+
+    monkeypatch.setattr(opc, "write", write)
+    with pytest.raises(TimeoutError, match="Reset.*acknowledgement"):
+        control.run_from_files(modules, [recipe])
+    assert plant.commands == [("CommandExt", c) for c in (4, 1024, 2)]
+    assert plant.history == [STARTING, EXECUTE, COMPLETED, RESETTING, IDLE]
+
+
+@pytest.mark.parametrize("condition", [
+    "Level Gauge >= 12 AND Temp Probe > 3", "True OR True", "NOT (Level Gauge >= 12)",
+    "Level Gauge >= 12 and True", "True or False", "not(True)",
+])
+def test_compound_transition_rejected_before_first_write(plant, tmp_path, condition):
+    recipe, modules = sensor_recipe(tmp_path, condition=condition)
+    with pytest.raises(ValueError, match="Unsupported compound transition"):
+        control.run_from_files(modules, [recipe])
+    assert plant.writes == []
+
+
+@pytest.mark.parametrize("threshold", ["NaN", "inf", "-inf", "unknown"])
+def test_invalid_sensor_threshold_rejected_before_start(plant, tmp_path, threshold):
+    recipe, modules = sensor_recipe(tmp_path, condition=f"Level Gauge >= {threshold}")
+    with pytest.raises(ValueError, match="Invalid threshold.*Gauge"):
+        control.run_from_files(modules, [recipe])
+    assert plant.writes == []
+
+
+@pytest.mark.parametrize("condition", ["Level Gauge >=", "Temp Gauge != 3"])
+def test_malformed_sensor_condition_rejected_before_start(plant, tmp_path, condition):
+    recipe, modules = sensor_recipe(tmp_path, condition=condition)
+    with pytest.raises(ValueError, match="Invalid sensor transition"):
+        control.run_from_files(modules, [recipe])
+    assert plant.writes == []
+
+
+def test_later_recipe_rejected_before_recording(plant, tmp_path, monkeypatch):
+    from src.backend import opcua_recording
+
+    def unexpected_recorder(**kwargs):
+        pytest.fail("A rejected plan must not start recording")
+
+    monkeypatch.setattr(opcua_recording, "OpcUaRecordingManager", unexpected_recorder)
+    first, modules = sensor_recipe(tmp_path)
+    first = first.rename(tmp_path / "first.xml")
+    second = write_recipe(tmp_path, [("Next", "Spin", "True OR False")])
+    with pytest.raises(ValueError, match="Unsupported compound transition"):
+        control.run_from_files(modules, [first, second], recording_enabled=True)
+    assert plant.writes == []
+
+
+def test_direct_execution_prechecks_later_transitions(plant):
+    plan = plant.double()
+    plan[-1][0].cond = "NOT True"
+    with pytest.raises(ValueError, match="Unsupported compound transition"):
+        control.main(plan, [plant.module])
+    assert plant.writes == []
+
+
+def test_operator_substrings_in_identifiers_are_not_boolean_expressions(plant):
+    label = "SENSOR_BAND_NOTICE"
+    control.main(iter([plant.step(label), plant.transition(label)]), [plant.module])
+    assert plant.history == [STARTING, EXECUTE, COMPLETED, RESETTING, IDLE]

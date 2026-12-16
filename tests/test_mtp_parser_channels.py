@@ -1,6 +1,6 @@
-from pathlib import Path
 from xml.etree.ElementTree import fromstring
 
+from synthetic_data import catalog_files
 from src.backend.mtp_models import Instance
 from src.backend.mtp_parser import (
     NAMESPACE,
@@ -64,45 +64,35 @@ def test_channel_resolution_reads_identifier_and_access_with_default_fallbacks()
     assert instance.paramElem["V"]["Access"] is None
 
 
-def test_hc10_string_process_value_and_access_are_available_to_procedures():
-    artifact = (
-        Path(__file__).resolve().parents[1]
-        / "artifacts"
-        / "2025-11-18-HC10_MTP_V3.0.0.aml"
-    )
-
-    mtp = getMtps([artifact])[0]
-    base_value = mtp.getInstanceByName("ProcVal_StartingTime_Heater")
+def test_string_process_value_and_access_are_available_to_procedures(tmp_path):
+    _, modules = catalog_files(tmp_path)
+    mtp = getMtps(modules)[0]
+    base_value = mtp.getInstanceByName("RunNote")
     procedure_values = [
         parameter
         for procedure in mtp.procs
         for parameter in procedure.params
-        if parameter.name == "ProcVal_StartingTime_Heater"
+        if parameter.name == "RunNote"
     ]
 
     expected = {
         "Type": "STRING",
-        "ID": "GVL_MTP.ProcVal_StartingTime_Heater.Text",
+        "ID": "Bench.RunNote.Text",
         "Default": None,
         "Access": 1,
     }
     assert base_value.paramElem["Text"] == expected
-    assert procedure_values
+    assert len(procedure_values) == 2
+    assert base_value.parameter_type == "StringView"
+    assert all(value is not base_value for value in procedure_values)
     assert all(value.parameter_type == "ProcessValueOut" for value in procedure_values)
     assert all(value.paramElem["Text"] == expected for value in procedure_values)
 
 
-def test_hc10_vout_identifier_preserves_read_access():
-    artifact = (
-        Path(__file__).resolve().parents[1]
-        / "artifacts"
-        / "2025-11-18-HC10_MTP_V3.0.0.aml"
-    )
+def test_vout_identifier_preserves_read_access(tmp_path):
+    _, modules = catalog_files(tmp_path)
+    mtp = getMtps(modules)[0]
+    parameter = mtp.getInstanceByName("Stroke")
 
-    mtp = getMtps([artifact])[0]
-    parameter = mtp.getInstanceByName("HC10_Duration_Dosing")
-
-    assert parameter.paramElem["VOut"]["ID"] == (
-        "GVL_MTP.HC10_Dosing.HC10_Duration_Dosing.VOut"
-    )
+    assert parameter.paramElem["VOut"]["ID"] == "Bench.Stroke.VOut"
     assert parameter.paramElem["VOut"]["Access"] == 1
