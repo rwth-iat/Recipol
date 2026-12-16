@@ -11,6 +11,9 @@ import pytest
 from src.backend import opcua_recording as recording
 
 
+LUMEN_URL = "opc.tcp://127.0.0.1:49101/"
+
+
 def _read_sections(path):
     rows = list(csv.reader(path.open(encoding="utf-8", newline=""), delimiter=";"))
     sections = {}
@@ -64,7 +67,7 @@ def _step(
     procedure_id,
     parameters,
     *,
-    endpoint="opc.tcp://module:4840",
+    endpoint="opc.tcp://127.0.0.1:4840/",
     namespace="urn:test:module",
     step_id=None,
     recipe_parameters=None,
@@ -123,11 +126,11 @@ def test_catalog_selects_procedure_channels_deduplicates_and_filters_access(tmp_
     manager = recording.OpcUaRecordingManager(
         [
             _step(
-                "HC10",
+                "Lumen",
                 "10",
                 [common, text_value, setpoint, process_input, write_only, unrelated],
             ),
-            _step("HC10", "20", [same_node]),
+            _step("Lumen", "20", [same_node]),
             {"bml": object(), "mtp": None, "inst": None},
             ["parallel-step-is-not-top-level"],
         ],
@@ -162,11 +165,11 @@ def test_catalog_is_deterministic_for_reversed_conflicting_metadata(tmp_path):
     )
     alpha_step = _step(
         "AlphaModule", "alpha-procedure", [alpha],
-        endpoint="opc.tcp://shared", namespace="urn:shared", step_id="001",
+        endpoint="opc.tcp://127.0.0.1:49103/", namespace="urn:shared", step_id="001",
     )
     zeta_step = _step(
         "ZetaModule", "zeta-procedure", [zeta],
-        endpoint="opc.tcp://shared", namespace="urn:shared", step_id="002",
+        endpoint="opc.tcp://127.0.0.1:49103/", namespace="urn:shared", step_id="002",
     )
 
     rows = []
@@ -194,12 +197,12 @@ def test_catalog_is_deterministic_for_reversed_conflicting_metadata(tmp_path):
 
 def test_duplicate_step_ids_are_disambiguated(tmp_path):
     first = _step(
-        "HC10", "first-procedure",
+        "Lumen", "first-procedure",
         [_parameter("First", "ProcessValueOut", "V", "A")],
         step_id="001",
     )
     second = _step(
-        "HC10", "second-procedure",
+        "Lumen", "second-procedure",
         [_parameter("Second", "ProcessValueOut", "V", "B")],
         step_id="001",
     )
@@ -226,14 +229,14 @@ def test_metadata_lists_modules_even_when_all_module_signals_are_unreadable(tmp_
         "Target", "ProcessValueIn", "V", "Target", access="2"
     )
     manager = recording.OpcUaRecordingManager(
-        [_step("HC10", "10", [readable]), _step("HC20", "20", [write_only])],
+        [_step("Lumen", "10", [readable]), _step("Opal", "20", [write_only])],
         [], logger=lambda _message: None, output_path=tmp_path / "record.csv",
     )
     manager.signals, _ = manager._build_signal_catalog()
 
     metadata = dict(manager._metadata("completed", "partial", None))
 
-    assert metadata["modules"] == "HC10;HC20"
+    assert metadata["modules"] == "Lumen;Opal"
 
 
 def test_procedure_parameters_use_configured_step_values_and_serialize(tmp_path):
@@ -248,7 +251,7 @@ def test_procedure_parameters_use_configured_step_values_and_serialize(tmp_path)
     )
     recipe_unit = SimpleNamespace(id=f"recipe:{setpoint.id}", unit="Degree Celsius")
     step = _step(
-        "HC10",
+        "Lumen",
         "procedure-uuid",
         [setpoint, flag, not_configured],
         step_id="003",
@@ -266,7 +269,7 @@ def test_procedure_parameters_use_configured_step_values_and_serialize(tmp_path)
     assert len(records) == 2
     assert records[0] == recording.ProcedureParameterRecord(
         step_id="003",
-        module_name="HC10",
+        module_name="Lumen",
         procedure_id="procedure-uuid",
         procedure_number="3",
         procedure_name="Procedure procedure-uuid",
@@ -282,7 +285,7 @@ def test_procedure_parameters_use_configured_step_values_and_serialize(tmp_path)
     manager.procedure_parameters = records
     manager.signals = [
         recording.SignalDescriptor(
-            "url", "ns", "SetTemp", "HC10", "ProcedureParameter",
+            "url", "ns", "SetTemp", "Lumen", "ProcedureParameter",
             "Set temperature", "VOut", "degC",
         )
     ]
@@ -296,7 +299,7 @@ def test_procedure_parameters_use_configured_step_values_and_serialize(tmp_path)
 
     parameter_rows = _read_sections(manager.output_path)["procedure_parameters"]
     assert parameter_rows[1][0:5] == [
-        "003", "HC10", "procedure-uuid", "3", "Procedure procedure-uuid",
+        "003", "Lumen", "procedure-uuid", "3", "Procedure procedure-uuid",
     ]
     assert parameter_rows[1][5:] == [
         setpoint.id, "Set temperature", "24", "Degree Celsius",
@@ -394,25 +397,25 @@ def test_start_uses_one_client_and_subscription_per_module(monkeypatch, tmp_path
     monkeypatch.setattr(recording, "Client", _FakeClient)
     procedure = [
         _step(
-            "HC10",
+            "Lumen",
             "10",
             [_parameter("Temperature", "ProcessValueOut", "V", "Temp")],
-            endpoint="opc.tcp://hc10",
-            namespace="urn:hc10",
+            endpoint=LUMEN_URL,
+            namespace="urn:lumen",
         ),
         _step(
-            "HC10",
+            "Lumen",
             "20",
             [_parameter("Level", "ProcessValueOut", "V", "Level")],
-            endpoint="opc.tcp://hc10",
-            namespace="urn:hc10",
+            endpoint=LUMEN_URL,
+            namespace="urn:lumen",
         ),
         _step(
-            "HC20",
+            "Opal",
             "30",
             [_parameter("Flow", "ProcessValueOut", "V", "Flow")],
-            endpoint="opc.tcp://hc20",
-            namespace="urn:hc20",
+            endpoint="opc.tcp://127.0.0.1:49102/",
+            namespace="urn:opal",
         ),
     ]
     manager = recording.OpcUaRecordingManager(
@@ -467,11 +470,11 @@ def test_csv_contains_metadata_wide_values_quality_and_replaces_existing(
     manager = recording.OpcUaRecordingManager(
         [
             _step(
-                "HC10",
+                "Lumen",
                 "10",
                 [_parameter("Temperature", "ProcessValueOut", "V", "Temp")],
-                endpoint="opc.tcp://hc10",
-                namespace="urn:hc10",
+                endpoint=LUMEN_URL,
+                namespace="urn:lumen",
             )
         ],
         [recipe],
@@ -502,7 +505,7 @@ def test_csv_contains_metadata_wide_values_quality_and_replaces_existing(
     assert metadata["recipe_status"] == "failed"
     assert metadata["recording_status"] == "partial"
     assert metadata["sampling_interval_s"] == "1"
-    assert metadata["modules"] == "HC10"
+    assert metadata["modules"] == "Lumen"
     assert metadata["error"] == "RuntimeError: service failure"
     assert parameter_rows[0] == [
         "step_id", "module", "procedure_id", "procedure_number",
@@ -511,7 +514,7 @@ def test_csv_contains_metadata_wide_values_quality_and_replaces_existing(
     ]
     assert len(parameter_rows) == 1
     assert signal_rows[1][0] == "S001"
-    assert signal_rows[1][1] == "HC10"
+    assert signal_rows[1][1] == "Lumen"
     assert signal_rows[1][5:9] == [
         "ProcessValueOut", "Temperature", "V", "",
     ]
@@ -528,20 +531,20 @@ def test_csv_contains_metadata_wide_values_quality_and_replaces_existing(
 
 def test_csv_roundtrip_preserves_boolean_text_and_missing_quality(tmp_path):
     signal = recording.SignalDescriptor(
-        endpoint="opc.tcp://hc10",
-        namespace="urn:hc10",
+        endpoint=LUMEN_URL,
+        namespace="urn:lumen",
         node_address="Full",
-        module_name="HC10",
+        module_name="Lumen",
         signal_type="ProcessValueIn",
         signal_name="Target full",
         channel="V",
         procedure_ids={"10"},
     )
     text_signal = recording.SignalDescriptor(
-        endpoint="opc.tcp://hc10",
-        namespace="urn:hc10",
+        endpoint=LUMEN_URL,
+        namespace="urn:lumen",
         node_address="BatchName",
-        module_name="HC10",
+        module_name="Lumen",
         signal_type="ProcessValueOut",
         signal_name="Batch; outer | line",
         channel="Text",
@@ -626,14 +629,14 @@ def test_mixed_subscription_results_keep_only_successful_nodes(monkeypatch, tmp_
     messages = []
     procedure = [
         _step(
-            "HC10",
+            "Lumen",
             "10",
             [
                 _parameter("Accepted", "ProcessValueOut", "V", "A.Good"),
                 _parameter("Rejected", "ProcessValueOut", "V", "B.Rejected"),
             ],
-            endpoint="opc.tcp://hc10",
-            namespace="urn:hc10",
+            endpoint=LUMEN_URL,
+            namespace="urn:lumen",
         )
     ]
     manager = recording.OpcUaRecordingManager(
@@ -667,10 +670,10 @@ def test_bad_wrapped_status_marks_group_unavailable_and_forces_reconnect(
     monkeypatch, tmp_path
 ):
     signal = recording.SignalDescriptor(
-        "opc.tcp://hc10",
-        "urn:hc10",
+        LUMEN_URL,
+        "urn:lumen",
         "Temperature",
-        "HC10",
+        "Lumen",
         "ProcessValueOut",
         "Temperature",
         "V",
@@ -741,7 +744,7 @@ def test_run_propagates_sampler_failure_even_when_stop_completes_and_cleans_up(
         logger=lambda _message: None,
         output_path=tmp_path / "lastRecord.csv",
     )
-    group_key = ("opc.tcp://hc10", "urn:hc10", "HC10")
+    group_key = (LUMEN_URL, "urn:lumen", "Lumen")
     manager._connections[group_key] = recording._Connection(
         client=object(), subscription=None, nodes=[], signals=[]
     )
@@ -818,11 +821,11 @@ def test_missing_asyncua_client_finalizes_failed_recording(monkeypatch, tmp_path
     manager = recording.OpcUaRecordingManager(
         [
             _step(
-                "HC10",
+                "Lumen",
                 "10",
                 [_parameter("Temperature", "ProcessValueOut", "V", "Temp")],
-                endpoint="opc.tcp://hc10",
-                namespace="urn:hc10",
+                endpoint=LUMEN_URL,
+                namespace="urn:lumen",
             )
         ],
         [],

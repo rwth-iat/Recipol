@@ -1,13 +1,15 @@
-import asyncio
+from datetime import datetime
+from enum import IntEnum
+import math
+import operator
+import re
 from asyncua import Client, ua
 import time
-from . import orchestration as oc
+from . import opcua_sessions as opc
 from typing import Any
 from . import mtpparser as mtp
-import csv
 from . import b2mmlparser as bml
 from . import sequenz as seq
-import os.path
 
 _log_cb = None
 
@@ -21,23 +23,23 @@ def _log(msg: str):
             pass
 
 
-def _wait_until(check_fn, timeout_s: float, sleep_s: float, timeout_msg: str):
-    start = time.monotonic()
-    while True:
-        if check_fn():
-            return True
-        if time.monotonic() - start >= timeout_s:
-            _log(timeout_msg)
-            raise TimeoutError(timeout_msg)
-        time.sleep(sleep_s)
+def _wait_until(check_fn, timeout_s, description, *, interval=None):
+    if interval is None:
+        interval = opc.POLL_INTERVAL
+    if not math.isfinite(interval) or interval <= 0:
+        raise ValueError("OPC UA polling interval must be finite and positive")
+    deadline = None if timeout_s is None else time.monotonic() + timeout_s
+    while deadline is None or time.monotonic() < deadline:
+        matched = check_fn()
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            break
+        if matched:
+            return matched
+        delay = interval if remaining is None else min(interval, remaining)
+        time.sleep(delay)
+    raise TimeoutError(f"[EXEC] Timeout waiting for {description} ({timeout_s} s).")
 
-
-### global variables
-#url = "opc.tcp://192.168.0.10:4840"
-url = ""
-ns = ""
-#namespace = "urn:BeckhoffAutomation:Ua:PLC1"
-#pea = mtp.mtps[1]                        
 
 def getUaType(dtype:str) -> ua.VariantType:
     match(dtype):
@@ -53,53 +55,38 @@ def getUaType(dtype:str) -> ua.VariantType:
             return ua.VariantType.Int32
         case "INT":
             return ua.VariantType.Int16
-        
-def getStateByEncoding(code:int) -> str:
-    match(code):
-        case 1:
-            return "Not used"
-        case 2:
-            return  "Not used"
-        case 4:
-            return "Stopped"
-        case 8:
-            return "Starting"
-        case 16:
-            return "Idle"
-        case 32:
-            return "Paused"
-        case 64:
-            return "Execute"
-        case 128:
-            return "Stopping"
-        case 256:
-            return "Aborting"
-        case 512:
-            return "Aborted"
-        case 1024:
-            return "Holding"
-        case 2048:
-            return "Held"
-        case 4096:
-            return "Unholding"
-        case 8192:
-            return "Pausing"
-        case 16384:
-            return "Resuming"
-        case 32768:
-            return "Resetting"
-        case 65536:
-            return "Completing"
-        case 131072:
-            return "Completed"
-        case _:
-            return "Illegal state"
 
-async def getNamespaceId(opcurl:str, ns:str) -> int:
-    client = Client(url=opcurl)
-    async with client:
-        nsid = await client.get_namespace_index(uri=ns)
-        return nsid
+
+class _State(IntEnum):
+    Stopped = 4
+    Starting = 8
+    Idle = 16
+    Paused = 32
+    Execute = 64
+    Stopping = 128
+    Aborting = 256
+    Aborted = 512
+    Holding = 1024
+    Held = 2048
+    Unholding = 4096
+    Pausing = 8192
+    Resuming = 16384
+    Resetting = 32768
+    Completing = 65536
+    Completed = 131072
+
+
+def getStateByEncoding(code: int) -> str:
+    if code in (1, 2):
+        return "Not used"
+    try:
+        return _State(code).name
+    except ValueError:
+        return "Illegal state"
+
+
+async def getNamespaceId(opcurl: str, ns: str, *, sessions=None) -> int:
+    return await opc.async_call(opc.Sessions.namespace, opcurl, ns, sessions=sessions)
 
 async def getNamespace(opcurl:str) -> str:
     async with Client(url=opcurl) as client:
@@ -117,187 +104,355 @@ async def getNamespace(opcurl:str) -> str:
             nsid = await client.get_namespace_index(uri=nsarray[int(ns)])
             return nsid
     
-# async def getVariantType(opcurl:str, nsIndex:str, nodeAddress:str):
-#     async with Client(url=url) as client:
-#         node = client.get_node(f'ns={nsIndex};s={nodeAddress}')
-#         val = await node.read_data_type_as_variant_type()
-#         return val
-    
-async def writeNodeValue(opcurl:str, nsIndex:str, nodeAddress:str, value:Any) -> None:
-    async with Client(url=opcurl) as client:
-        node = client.get_node(f"ns={nsIndex};s={nodeAddress}")
-        variantType = await node.read_data_type_as_variant_type()
-        dv = ua.DataValue(ua.Variant(value, variantType))
-        await node.set_data_value(dv)
+async def writeNodeValue(opcurl: str, nsIndex: str, nodeAddress: str, value: Any, *, sessions=None) -> None:
+    await opc.async_call(opc.Sessions.write, opcurl, nsIndex, nodeAddress, value, sessions=sessions)
 
-async def readNodeValue(opcurl: str, nsIndex: str, nodeAddress: str, context: str | None = None) -> Any:
-    node_id = f"ns={nsIndex};s={nodeAddress}"
-    try:
-        async with Client(url=opcurl) as client:
-            node = client.get_node(node_id)
-            return await node.read_value()
-    except Exception as e:
-        ctx = f" ({context})" if context else ""
-        print(f"[OPC UA] Failed to read NodeId '{node_id}' on '{opcurl}'{ctx}: {type(e).__name__}: {e}")
-        raise
-    
+
+async def readNodeValue(opcurl: str, nsIndex: str, nodeAddress: str, context: str | None = None, *, sessions=None) -> Any:
+    return await opc.async_call(opc.Sessions.read, opcurl, nsIndex, nodeAddress, context, sessions=sessions)
+
+
 def changeParameterValue(opcurl:str, mode:str, nsIndex:str, service:mtp.Service, param:mtp.Instance, value:Any) -> None:
     if mode == "op":
         # set source to operator mode
-        asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=param.paramElem['StateOpOp']['ID'], value=1))
+        opc.write(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=param.paramElem['StateOpOp']['ID'], value=1)
         # set value in operator mode
-        asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=param.paramElem['VOp']['ID'], value=value))
+        opc.write(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=param.paramElem['VOp']['ID'], value=value)
         # apply parameter changes
-        asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=param.paramElem['ApplyOp']['ID'], value=1))
+        opc.write(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=param.paramElem['ApplyOp']['ID'], value=1)
     elif mode == "aut":
         # set source to automatic mode
-        asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=param.paramElem['StateAutOp']['ID'], value=1))
+        opc.write(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=param.paramElem['StateAutOp']['ID'], value=1)
         # set value in automatic mode
-        asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=param.paramElem['VExt']['ID'], value=value))
+        opc.write(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=param.paramElem['VExt']['ID'], value=value)
         # apply parameter changes
-        asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=param.paramElem['ApplyExt']['ID'], value=1))
+        opc.write(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=param.paramElem['ApplyExt']['ID'], value=1)
 
-def setProcedure(opcurl:str, mode:str, nsIndex:str, service:mtp.Service, procId:int) -> None:
-    if mode == "op":
-        # set value in operator mode
-        asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['ProcedureOp']['ID'], value=procId))
-        # apply parameter changes
-        #asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['ProcParamApplyOp']['ID'], value=1))
-    elif mode == "aut":
-        # set value in automatic mode
-        asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['ProcedureExt']['ID'], value=procId))
-        # apply parameter changes
-        #asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['ProcParamApplyExt']['ID'], value=1))
 
-def startService(opcurl:str, mode:str, nsIndex:str, service:mtp.Service) -> None:
-    if mode == "op":
-        # run service in operator mode
-        asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['CommandOp']['ID'], value=4))
-    elif mode == "aut":
-        # run service in automatic mode
-        asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['CommandExt']['ID'], value=4))
+_LEVEL_1 = {_State.Execute, _State.Pausing, _State.Paused, _State.Resuming}
+_LEVEL_2 = _LEVEL_1 | {_State.Starting, _State.Completing, _State.Unholding}
+_LEVEL_3 = _LEVEL_2 | {_State.Holding, _State.Held}
+_LEVEL_4 = _LEVEL_3 | {_State.Stopping, _State.Stopped}
+_FINISHED = {_State.Completed, _State.Stopped, _State.Aborted}
+_RUNNING = {_State.Execute, _State.Completing, _State.Completed}
 
-def resetService(opcurl:str, mode:str, nsIndex:str, service:mtp.Service) -> None:
-    if mode == "op":
-        # run service in operator mode
-        asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['CommandOp']['ID'], value=2))
-    elif mode == "aut":
-        # run service in automatic mode
-        asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['CommandExt']['ID'], value=2))
+# name, admissible source states, confirmed effects
+_COMMANDS = {
+    2: ("Reset", _FINISHED, {_State.Idle}),
+    4: ("Start", {_State.Idle}, _RUNNING),
+    8: ("Stop", _LEVEL_3, {_State.Stopped}),
+    16: ("Hold", _LEVEL_2, {_State.Held}),
+    32: ("Unhold", {_State.Held}, _RUNNING),
+    64: ("Pause", {_State.Execute}, {_State.Paused}),
+    128: ("Resume", {_State.Paused}, _RUNNING),
+    256: ("Abort", _LEVEL_4, {_State.Aborted}),
+    512: ("Restart", {_State.Execute}, _RUNNING),
+    1024: ("Complete", _LEVEL_1, {_State.Completed}),
+}
+_COMMAND_MASK = sum(_COMMANDS)
 
-def stopService(opcurl:str, mode:str, nsIndex:str, service:mtp.Service) -> None:
-    if mode == "op":
-        # run service in operator mode
-        asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['CommandOp']['ID'], value=8))
-    elif mode == "aut":
-        # run service in automatic mode
-        asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['CommandExt']['ID'], value=8))
 
-def holdService(opcurl:str, mode:str, nsIndex:str, service:mtp.Service) -> None:
-    if mode == "op":
-        # run service in operator mode
-        asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['CommandOp']['ID'], value=16))
-    elif mode == "aut":
-        # run service in automatic mode
-        asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['CommandExt']['ID'], value=16))
+def _trace(message):
+    _log(f"[EXEC] {datetime.now().astimezone().isoformat(timespec='milliseconds')} {message}")
 
-def unholdService(opcurl:str, mode:str, nsIndex:str, service:mtp.Service) -> None:
-    if mode == "op":
-        # run service in operator mode
-        asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['CommandOp']['ID'], value=32))
-    elif mode == "aut":
-        # run service in automatic mode
-        asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['CommandExt']['ID'], value=32))
 
-def pauseService(opcurl:str, mode:str, nsIndex:str, service:mtp.Service) -> None:
-    if mode == "op":
-        # run service in operator mode
-        asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['CommandOp']['ID'], value=64))
-    elif mode == "aut":
-        # run service in automatic mode
-        asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['CommandExt']['ID'], value=64))
+def _address(service, key, access=1):
+    descriptor = service.paramElem.get(key)
+    address = descriptor.get("ID") if isinstance(descriptor, dict) else None
+    if not isinstance(address, str) or not address.strip():
+        raise ValueError(f"{service.name}: missing or invalid {key} node")
+    rights = descriptor.get("Access")
+    if rights is not None and (type(rights) is not int or rights < 0 or rights & access != access):
+        raise ValueError(f"{service.name}: insufficient {key} access ({rights!r})")
+    return address
 
-def resumeService(opcurl:str, mode:str, nsIndex:str, service:mtp.Service) -> None:
-    if mode == "op":
-        # run service in operator mode
-        asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['CommandOp']['ID'], value=128))
-    elif mode == "aut":
-        # run service in automatic mode
-        asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['CommandExt']['ID'], value=128))
 
-def abortService(opcurl:str, mode:str, nsIndex:str, service:mtp.Service) -> None:
-    if mode == "op":
-        # run service in operator mode
-        asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['CommandOp']['ID'], value=256))
-    elif mode == "aut":
-        # run service in automatic mode
-        asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['CommandExt']['ID'], value=256))
+def _word(value, key):
+    if type(value) is not int or not 0 <= value <= 0xFFFFFFFF:
+        raise ValueError(f"Invalid {key} DWORD: {value!r}")
+    return value
 
-def restartService(opcurl:str, mode:str, nsIndex:str, service:mtp.Service) -> None:
-    if mode == "op":
-        # run service in operator mode
-        asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['CommandOp']['ID'], value=512))
-    elif mode == "aut":
-        # run service in automatic mode
-        asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['CommandExt']['ID'], value=512))
 
-def completeService(opcurl:str, mode:str, nsIndex:str, service:mtp.Service) -> None:
-    if mode == "op":
-        # run service in operator mode
-        asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['CommandOp']['ID'], value=1024))
-    elif mode == "aut":
-        # run service in automatic mode
-        asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['CommandExt']['ID'], value=1024))
+def _handshake_wait(check, timeout, description):
+    if timeout is None or not math.isfinite(timeout) or timeout < 0:
+        raise ValueError("Service handshake requires a finite, non-negative timeout")
+    return _wait_until(check, timeout, description, interval=opc.COMMAND_POLL_INTERVAL)
 
-def setOperationMode(opcurl:str, mode:str, nsIndex:str, service:mtp.Service) -> None:
-    if mode == "op":
-        # set operation mode to operator
-        asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['StateOpOp']['ID'], value=1))
-    elif mode == "aut":
-        # set operation mode to automatic
-        asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['StateAutOp']['ID'], value=1))
-        # set source to external
-        asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['SrcExtOp']['ID'], value=1))
+
+class _ServiceControl:
+    """One MTP service on the worker's existing OPC UA session."""
+
+    def __init__(self, url, mode, idx, service):
+        if mode not in ("op", "aut"):
+            raise ValueError(f"Unsupported service mode {mode!r}")
+        self.url = url
+        self.idx = idx
+        self.service = service
+        self.automatic = mode == "aut"
+        self.channel = "CommandExt" if self.automatic else "CommandOp"
+        self.label = f"{service.name} on '{url}' ns={idx}"
+        self.last_state = None
+        self.last_enable = None
+
+    def read(self, key):
+        return opc.read(self.url, self.idx, _address(self.service, key))
+
+    def write(self, key, value):
+        address = _address(self.service, key, access=2)
+        # A mis-mapped input must never turn a request into a feedback write.
+        for other, descriptor in self.service.paramElem.items():
+            if other != key and isinstance(descriptor, dict) and descriptor.get("ID") == address:
+                raise ValueError(f"{self.label}: {key} aliases {other}")
+        opc.write(self.url, self.idx, address, value)
+
+    def word(self, key):
+        return _word(self.read(key), key)
+
+    def flag(self, key):
+        value = self.read(key)
+        if type(value) not in (int, bool) or value not in (0, 1):
+            raise ValueError(f"{self.label}: invalid {key} flag {value!r}")
+        return bool(value)
+
+    def mode_active(self):
+        return (self.flag("StateAutAct") == self.automatic
+                and self.flag("StateOpAct") != self.automatic)
+
+    def require_mode(self):
+        if not self.mode_active() or (self.automatic and not self.flag("SrcExtAct")):
+            raise RuntimeError(f"{self.label}: mode/source for {self.channel} is not active")
+        internal = self.service.paramElem.get("SrcIntAct")
+        if self.automatic and internal and internal.get("ID") and self.flag("SrcIntAct"):
+            raise RuntimeError(f"{self.label}: contradictory source feedback")
+
+    def state(self):
+        value = self.word("StateCur")
+        try:
+            state = _State(value)
+        except ValueError as exc:
+            raise ValueError(f"{self.label}: invalid StateCur={value}") from exc
+        if state != self.last_state:
+            _trace(f"{self.label} StateCur={state.name} ({value})")
+            self.last_state = state
+        return state
+
+    def wait_clear(self, description, expected, observe=None):
+        def cleared():
+            value = self.word(self.channel)
+            if value not in (0, expected):
+                raise RuntimeError(f"{description}: unexpected {self.channel}={value}")
+            if observe is not None:
+                observe()
+            return value == 0
+
+        _handshake_wait(cleared, opc.COMMAND_ACK_TIMEOUT, f"{description} {self.channel}=0")
+
+    def wait_previous(self, *, starting=False):
+        pending = self.word(self.channel)
+        if pending:
+            if pending not in _COMMANDS:
+                raise ValueError(f"{self.label}: invalid pending {self.channel}={pending}")
+            self.wait_clear(f"{self.label} prior command", pending)
+            if starting and pending in (4, 512):
+                raise RuntimeError(f"{self.label}: unresolved previous Start/Restart")
+        return pending
+
+    def prepare_idle(self):
+        pending = self.wait_previous(starting=True)
+        state = self.state()
+        if state == _State.Resetting or pending == 2:
+            _handshake_wait(lambda: self.state() == _State.Idle, opc.STATE_TIMEOUT,
+                            f"{self.label} Idle after Reset")
+        elif state == _State.Completed:
+            self.command(2)
+        elif state != _State.Idle:
+            raise RuntimeError(f"{self.label}: cannot start from {state.name}")
+
+    def enabled(self, code):
+        mask = self.word("CommandEn")
+        if mask & ~_COMMAND_MASK:
+            raise ValueError(f"{self.label}: invalid CommandEn={mask}")
+        if mask != self.last_enable:
+            _trace(f"{self.label} CommandEn={mask}")
+            self.last_enable = mask
+        return bool(mask & code)
+
+    def command(self, code, procedure=None):
+        if type(code) is not int or code not in _COMMANDS:
+            raise ValueError(f"Invalid service command {code!r}")
+        name, sources, targets = _COMMANDS[code]
+        label = f"{self.label} {name} ({code})"
+        _trace(f"{label} requested via {self.channel}")
+        _address(self.service, self.channel, access=3)
+        _address(self.service, "CommandEn")
+        self.require_mode()
+        pending = self.wait_previous(starting=code in (4, 512))
+        if pending == 2 and code == 2:
+            _handshake_wait(lambda: self.state() == _State.Idle, opc.STATE_TIMEOUT,
+                            f"{label} Idle after pending Reset")
+            return
+        _handshake_wait(lambda: self.enabled(code), opc.COMMAND_ENABLE_TIMEOUT, f"{label} CommandEn")
+
+        # Revalidate after potentially long interlocks. OPC UA does not make
+        # these reads and the following write atomic. One writer must own the service.
+        self.require_mode()
+        previous = None
+        if code in (4, 512):
+            requested = self.word("ProcedureReq")
+            if not requested or (procedure is not None and requested != procedure):
+                raise RuntimeError(f"{label}: ProcedureReq={requested}, expected {procedure}")
+            procedure = requested
+            previous = self.word("ProcedureCur")  # May still describe the previous run.
+        initial = self.state()
+        if initial not in sources:
+            raise RuntimeError(f"{label}: invalid source state {initial.name}")
+        if self.word(self.channel) or not self.enabled(code):
+            raise RuntimeError(f"{label}: command pending or enable withdrawn")
+        self.write(self.channel, code)  # Never retry, even if the response is lost.
+        _trace(f"{label} OPC UA write succeeded")
+
+        # Execute -> Starting -> Execute can look like no change at all.
+        # Sample also while Restart is still pending, before the PEA clears it.
+        restarting = False
+
+        def observe_restart():
+            nonlocal restarting
+            if self.state() == _State.Starting:
+                restarting = True
+
+        self.wait_clear(f"{label} acknowledgement", code, observe_restart if code == 512 else None)
+        _trace(f"{label} acknowledged ({self.channel}=0)")
+
+        def effect():
+            nonlocal restarting
+            state = self.state()
+            if state in targets:
+                if procedure is not None:
+                    current = self.word("ProcedureCur")
+                    if current != procedure:
+                        raise RuntimeError(f"{label}: ProcedureCur={current}, expected {procedure}")
+                    if code == 512 and not restarting and previous == current:
+                        return False
+                    _trace(f"{label} ProcedureCur={current}")
+                return True
+            if state == _State.Starting:
+                restarting = True
+            if state != initial and state in _FINISHED | {_State.Idle}:
+                raise RuntimeError(f"{label}: unexpected {state.name}")
+            return False
+
+        _handshake_wait(effect, opc.STATE_TIMEOUT, f"{label} state transition")
+
+
+def setOperationMode(opcurl: str, mode: str, nsIndex: str, service: mtp.Service) -> None:
+    with opc.communication_scope():
+        svc = _ServiceControl(opcurl, mode, nsIndex, service)
+        svc.write("StateAutOp" if svc.automatic else "StateOpOp", True)
+        _handshake_wait(svc.mode_active, opc.MODE_TIMEOUT, f"{svc.label} mode {mode}")
+        if svc.automatic:
+            svc.write("SrcExtOp", True)
+            _handshake_wait(lambda: svc.flag("SrcExtAct"), opc.MODE_TIMEOUT, f"{svc.label} SrcExtAct")
+        svc.require_mode()
+
+
+def setProcedure(opcurl: str, mode: str, nsIndex: str, service: mtp.Service, procId: int) -> None:
+    if not _word(procId, "ProcedureID"):
+        raise ValueError("ProcedureID 0 cannot be started")
+    with opc.communication_scope():
+        svc = _ServiceControl(opcurl, mode, nsIndex, service)
+        svc.require_mode()
+        svc.write("ProcedureExt" if svc.automatic else "ProcedureOp", procId)
+        _handshake_wait(lambda: svc.word("ProcedureReq") == procId, opc.MODE_TIMEOUT,
+                        f"{svc.label} ProcedureReq={procId}")
+        _trace(f"{svc.label} ProcedureReq={procId} confirmed")
+
+
+def _command(opcurl, mode, nsIndex, service, code, procedure=None):
+    with opc.communication_scope():
+        _ServiceControl(opcurl, mode, nsIndex, service).command(code, procedure)
+
+
+def resetService(opcurl: str, mode: str, nsIndex: str, service: mtp.Service) -> None:
+    _command(opcurl, mode, nsIndex, service, 2)
+
+
+def startService(opcurl: str, mode: str, nsIndex: str, service: mtp.Service,
+                 *, procedure: int | None = None) -> None:
+    _command(opcurl, mode, nsIndex, service, 4, procedure)
+
+
+def stopService(opcurl: str, mode: str, nsIndex: str, service: mtp.Service) -> None:
+    _command(opcurl, mode, nsIndex, service, 8)
+
+
+def holdService(opcurl: str, mode: str, nsIndex: str, service: mtp.Service) -> None:
+    _command(opcurl, mode, nsIndex, service, 16)
+
+
+def unholdService(opcurl: str, mode: str, nsIndex: str, service: mtp.Service) -> None:
+    _command(opcurl, mode, nsIndex, service, 32)
+
+
+def pauseService(opcurl: str, mode: str, nsIndex: str, service: mtp.Service) -> None:
+    _command(opcurl, mode, nsIndex, service, 64)
+
+
+def resumeService(opcurl: str, mode: str, nsIndex: str, service: mtp.Service) -> None:
+    _command(opcurl, mode, nsIndex, service, 128)
+
+
+def abortService(opcurl: str, mode: str, nsIndex: str, service: mtp.Service) -> None:
+    _command(opcurl, mode, nsIndex, service, 256)
+
+
+def restartService(opcurl: str, mode: str, nsIndex: str, service: mtp.Service) -> None:
+    _command(opcurl, mode, nsIndex, service, 512)
+
+
+def completeService(opcurl: str, mode: str, nsIndex: str, service: mtp.Service) -> None:
+    _command(opcurl, mode, nsIndex, service, 1024)
+
 
 def setOSLevel(opcurl:str, nsIndex:str, service:mtp.Service) -> None:
     # set os level to 1
-    asyncio.run(writeNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['OSLevel']['ID'], value=1))
+    opc.write(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['OSLevel']['ID'], value=1)
 
 def checkAutomaticMode(opcurl:str, nsIndex:str, service:mtp.Service) -> bool:
     # return the value
-    return asyncio.run(readNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['StateAutAct']['ID']))
+    return opc.read(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['StateAutAct']['ID'])
 
 def checkOperatorMode(opcurl:str, nsIndex:str, service:mtp.Service) -> bool:
     # return the value
-    return asyncio.run(readNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['StateOpAct']['ID']))
+    return opc.read(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['StateOpAct']['ID'])
 
 def checkCurrentState(opcurl: str, nsIndex: str, service: mtp.Service, context: str | None = None) -> int:
     # return the value
-    return asyncio.run(readNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['StateCur']['ID'], context=context))
+    return opc.read(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=service.paramElem['StateCur']['ID'], context=context)
 
-def readSensorValue(opcurl:str, nsIndex:str, sensor:mtp.Instance) -> Any:
-    # get the value of the sensor
-    if sensor.paramElem["V"]["ID"] is not None:
-        value = asyncio.run(readNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=sensor.paramElem["V"]["ID"]))
-    elif sensor.paramElem["VOut"]["ID"] is not None:
-        value = asyncio.run(readNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=sensor.paramElem["VOut"]["ID"]))
-    elif sensor.paramElem["Pos"]["ID"] is not None:
-        value = asyncio.run(readNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=sensor.paramElem["Pos"]["ID"]))
-    elif sensor.paramElem["Ctrl"]["ID"] is not None:
-        value = asyncio.run(readNodeValue(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=sensor.paramElem["Ctrl"]["ID"]))
+def _sensor_address(sensor):
+    for channel in ("V", "VOut", "Pos", "Ctrl"):
+        address = sensor.paramElem[channel]["ID"]
+        if address is not None:
+            return address
+    raise ValueError(f"No readable channel mapped for sensor '{sensor.name}'")
 
-    return value
+
+def readSensorValue(opcurl: str, nsIndex: str, sensor: mtp.Instance) -> Any:
+    return opc.read(opcurl, nsIndex, _sensor_address(sensor))
+
 
 def statusMonitoring(peas:list[mtp.Pea], url:str, idx:str) -> list[dict]:
+    with opc.communication_scope():
+        return _status_snapshot(peas)
+
+
+def _status_snapshot(peas):
     # gives an overview of the statuses of the services, sensors and actuators of the current pea
     statuses = [{"Name": "Time", "Value": time.localtime()}]
 
     for pea in peas:
         url = pea.url
-        if pea.nsid != None:
-            idx = pea.nsid
-        else:
-            idx = pea.nsid = asyncio.run(getNamespaceId(url, pea.ns))
+        idx = opc.namespace(url, pea.ns)
         for s in pea.servs:
             s: mtp.Service
             statuses.append({"Name": f"{pea.name}_{s.name}", "ID": s.refid, "Value": getStateByEncoding(code=checkCurrentState(opcurl=url, nsIndex=idx, service=s, context=f"PEA='{pea.name}', Service='{s.name}', Param='StateCur'"))})
@@ -306,21 +461,21 @@ def statusMonitoring(peas:list[mtp.Pea], url:str, idx:str) -> list[dict]:
             sa: mtp.Instance
             if sa.paramElem["V"]["ID"] is not None:
                 nodeAddress = sa.paramElem["V"]["ID"]
-                statuses.append({"Name": f"{pea.name}_{sa.name}", "ID": sa.id, "Value": asyncio.run(readNodeValue(opcurl=url, nsIndex=idx, nodeAddress=nodeAddress, context=f"PEA='{pea.name}', SA='{sa.name}', Param='V'"))})
+                statuses.append({"Name": f"{pea.name}_{sa.name}", "ID": sa.id, "Value": opc.read(opcurl=url, nsIndex=idx, nodeAddress=nodeAddress, context=f"PEA='{pea.name}', SA='{sa.name}', Param='V'")})
             elif sa.paramElem["VOut"]["ID"] is not None:
                 nodeAddress = sa.paramElem["VOut"]["ID"]
-                statuses.append({"Name": f"{pea.name}_{sa.name}", "ID": sa.id, "Value": asyncio.run(readNodeValue(opcurl=url, nsIndex=idx, nodeAddress=nodeAddress, context=f"PEA='{pea.name}', SA='{sa.name}', Param='VOut'"))})
+                statuses.append({"Name": f"{pea.name}_{sa.name}", "ID": sa.id, "Value": opc.read(opcurl=url, nsIndex=idx, nodeAddress=nodeAddress, context=f"PEA='{pea.name}', SA='{sa.name}', Param='VOut'")})
             elif sa.paramElem["Pos"]["ID"] is not None:
                 nodeAddress = sa.paramElem["Pos"]["ID"]
-                statuses.append({"Name": f"{pea.name}_{sa.name}", "ID": sa.id, "Value": asyncio.run(readNodeValue(opcurl=url, nsIndex=idx, nodeAddress=nodeAddress, context=f"PEA='{pea.name}', SA='{sa.name}', Param='Pos'"))})
+                statuses.append({"Name": f"{pea.name}_{sa.name}", "ID": sa.id, "Value": opc.read(opcurl=url, nsIndex=idx, nodeAddress=nodeAddress, context=f"PEA='{pea.name}', SA='{sa.name}', Param='Pos'")})
             elif sa.paramElem["Ctrl"]["ID"] is not None:
                 nodeAddress = sa.paramElem["Ctrl"]["ID"]
-                statuses.append({"Name": f"{pea.name}_{sa.name}", "ID": sa.id, "Value": asyncio.run(readNodeValue(opcurl=url, nsIndex=idx, nodeAddress=nodeAddress, context=f"PEA='{pea.name}', SA='{sa.name}', Param='Ctrl'"))})
+                statuses.append({"Name": f"{pea.name}_{sa.name}", "ID": sa.id, "Value": opc.read(opcurl=url, nsIndex=idx, nodeAddress=nodeAddress, context=f"PEA='{pea.name}', SA='{sa.name}', Param='Ctrl'")})
             elif sa.paramElem["FwdCtrl"]["ID"] is not None:
                 fwd_nodeAddress = sa.paramElem["FwdCtrl"]["ID"]
                 rev_nodeAddress = sa.paramElem["RevCtrl"]["ID"]
-                fwdval = asyncio.run(readNodeValue(opcurl=url, nsIndex=idx, nodeAddress=fwd_nodeAddress, context=f"PEA='{pea.name}', SA='{sa.name}', Param='FwdCtrl'"))
-                revval = asyncio.run(readNodeValue(opcurl=url, nsIndex=idx, nodeAddress=rev_nodeAddress, context=f"PEA='{pea.name}', SA='{sa.name}', Param='RevCtrl'"))
+                fwdval = opc.read(opcurl=url, nsIndex=idx, nodeAddress=fwd_nodeAddress, context=f"PEA='{pea.name}', SA='{sa.name}', Param='FwdCtrl'")
+                revval = opc.read(opcurl=url, nsIndex=idx, nodeAddress=rev_nodeAddress, context=f"PEA='{pea.name}', SA='{sa.name}', Param='RevCtrl'")
                 if fwdval == True or fwdval == 1:
                     statuses.append({"Name": f"{pea.name}_{sa.name}", "ID": sa.id, "Value": "1"})
                 elif revval == True or revval == 1:
@@ -330,305 +485,221 @@ def statusMonitoring(peas:list[mtp.Pea], url:str, idx:str) -> list[dict]:
 
     return statuses
 
-def main(proc:list[dict[bml.Element, mtp.Pea, mtp.Procedure, list[mtp.Instance]]], mtps:list[mtp.Pea]):
-    # initial flags
-    matFlag = True
-    firstStepFlag = True
 
-    # create filename with current timestamp
-#     data_dir = os.path.join(os.path.dirname(__file__), "Datahistory")
-#     os.makedirs(data_dir, exist_ok=True)
-#     filename = os.path.join(data_dir, f"log_{time.strftime('%d-%m-%Y_%H-%M-%S')}.csv")
-# 
-    # create list of headers
-    headers:list[str] = ["Time"]
-    for m in mtps:
-        for s in m.servs:
-            s: mtp.Service
-            headers.append(f"{m.name}_{s.name}")
-        for sa in m.sensacts:
-            sa: mtp.Instance
-            headers.append(f"{m.name}_{sa.name}")
-    
-    if matFlag:
-        for p in proc:
-            if type(p) is list:
-                if type(p[0]) is dict:
-                    # To Do: step in a parallel function
-                    pass
-                else:
-                    # To Do: transition in a parallel function
-                    pass
+def _service_state_wait(module, idx, service, targets, timeout, description):
+    svc = _ServiceControl(module.url, "aut", idx, service)
+    node_id = _address(service, "StateCur")
+
+    # A long Execute is legitimate. A stalled terminal transition has its
+    # own deadline, independent of how long the process has already run.
+    changing_since = None
+
+    def sample():
+        nonlocal changing_since
+        previous = svc.last_state
+        state = svc.state()
+        if state in targets:
+            return state
+        if state in _FINISHED or state == _State.Idle or (
+                state == _State.Resetting and _State.Idle not in targets):
+            raise RuntimeError(f"{description}: unexpected {state.name}")
+        if state in (_State.Completing, _State.Aborting, _State.Stopping):
+            if previous != state:
+                changing_since = time.monotonic()
+            elif time.monotonic() - changing_since >= opc.STATE_TIMEOUT:
+                raise TimeoutError(f"{description}: {svc.label} stuck in {state.name}")
+        return None
+
+    _log(f"[EXEC] Waiting for {description}...")
+    return _wait_until(sample, timeout, f"{description} on '{module.url}' ns={idx};s={node_id}")
+
+
+def _start_step(step):
+    module = step["mtp"]
+    procedure = step["inst"]
+    service = module.getService(procedure.serviceId)
+    if service is None:
+        raise ValueError(f"Unknown MTP service '{procedure.serviceId}' on '{module.name}'")
+    url = module.url
+    with opc.communication_scope():
+        idx = opc.namespace(url, module.ns)
+        svc = _ServiceControl(url, "aut", idx, service)
+        for key in ("StateCur", "StateAutAct", "StateOpAct", "SrcExtAct",
+                    "ProcedureReq", "ProcedureCur", "CommandEn"):
+            _address(service, key)
+        _address(service, "CommandExt", access=3)
+        setOperationMode(url, "aut", idx, service)
+        svc.prepare_idle()
+        setProcedure(url, "aut", idx, service, procedure.procId)
+        for param, value in step["params"]:
+            changeParameterValue(url, "aut", idx, service, param, int(value))
+        startService(url, "aut", idx, service, procedure=procedure.procId)
+
+
+_COMPARISONS = {">=": operator.ge, ">": operator.gt, "==": operator.eq,
+                "<=": operator.le, "<": operator.lt}
+
+
+def _sensor_threshold(sensor_name, value):
+    try:
+        threshold = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid threshold for sensor '{sensor_name}': {value!r}") from exc
+    if not math.isfinite(threshold):
+        raise ValueError(f"Invalid threshold for sensor '{sensor_name}': {value!r}")
+    return threshold
+
+
+def _sensor_transition(module, sensor_name, comparison, value, active_step):
+    if active_step is None:
+        raise ValueError(f"Sensor transition '{sensor_name}' requires an active service")
+    sensor = module.getInstanceByName(sensor_name)
+    address = _sensor_address(sensor)
+    idx = opc.namespace(module.url, module.ns)
+    compare = _COMPARISONS[comparison]
+    threshold = _sensor_threshold(sensor_name, value)
+
+    # The sensor can belong to a different PEA than the running service.
+    owner = active_step["mtp"]
+    procedure = active_step["inst"]
+    service = owner.getService(procedure.serviceId)
+    service_idx = opc.namespace(owner.url, owner.ns)
+    svc = _ServiceControl(owner.url, "aut", service_idx, service)
+    # AML supplies lexical booleans. In Python even the string "false" is truthy.
+    completing = str(procedure.compl).strip().lower()
+    if completing not in ("true", "1", "false", "0"):
+        raise ValueError(f"{svc.label}: invalid IsSelfCompleting={procedure.compl!r}")
+    self_completing = completing in ("true", "1")
+
+    def reached():
+        reading = opc.read(module.url, idx, address)
+        if type(reading) not in (int, float) or not math.isfinite(reading):
+            raise ValueError(f"Invalid reading for sensor '{sensor_name}' on '{module.name}': {reading!r}")
+        matched = compare(reading, threshold)
+        state = svc.state()
+        if state in (_State.Stopped, _State.Aborted, _State.Idle, _State.Resetting) or (
+                not self_completing and state in (_State.Completing, _State.Completed)):
+            raise RuntimeError(f"{svc.label}: unexpected {state.name} waiting for sensor")
+        return state if matched else None
+
+    state = _wait_until(
+        reached, opc.PROCESS_TIMEOUT,
+        f"sensor '{sensor_name}' {comparison} {value} on '{module.url}' ns={idx};s={address}",
+    )
+    if self_completing and state in (_State.Completing, _State.Completed):
+        # The service may already have finished when the sensor is sampled.
+        if state == _State.Completing:
+            _service_state_wait(owner, service_idx, service, {_State.Completed}, opc.STATE_TIMEOUT,
+                                f"service '{service.name}' to complete")
+    elif self_completing:
+        stopService(owner.url, "aut", service_idx, service)
+    else:
+        completeService(owner.url, "aut", service_idx, service)
+    resetService(owner.url, "aut", service_idx, service)
+
+
+def _step_transition(started, inst, value):
+    # Only the most recent confirmed invocation per service can own its StateCur.
+    matches = [s for s in started.values() if inst in (s["bml"].getName(), s["bml"].getId())]
+    if len(matches) != 1:
+        raise ValueError(f"Transition requires a unique started step '{inst}'")
+    step = matches[0]
+    module = step["mtp"]
+    service = module.getService(step["inst"].serviceId)
+    idx = opc.namespace(module.url, module.ns)
+    if value not in ("Idle", "Paused", "Held", "Completed", "Stopped", "Aborted"):
+        raise ValueError(f"Unsupported step state '{value}'")
+    target = _State[value]
+    targets = _FINISHED if target == _State.Completed else {target}
+    timeout = opc.PROCESS_TIMEOUT if target in _FINISHED else opc.STATE_TIMEOUT
+    state = _service_state_wait(module, idx, service, targets, timeout,
+                                f"step '{inst}' (service '{service.name}') to become {value}")
+    if target == _State.Completed:
+        if state != target:
+            if input(f"Step {inst} has {state.name.upper()}. Reset? y/n").lower() == "y":
+                resetService(module.url, "aut", idx, service)
+            raise RuntimeError(f"Step '{inst}' reached {state.name} while waiting for Completed")
+        resetService(module.url, "aut", idx, service)
+        return step
+
+
+def _service_key(step):
+    module = step["mtp"]
+    service = module.getService(step["inst"].serviceId)
+    return module.url, module.ns, _address(service, "StateCur")
+
+
+def _check_transitions(procedure):
+    """Reject compound conditions and invalid sensor thresholds before starting services."""
+    for item in procedure:
+        if isinstance(item, list):
+            _check_transitions(item)
+        elif not isinstance(item, dict):
+            element = item[0] if isinstance(item, tuple) else item
+            condition = element.cond or ""
+            if re.search(r"\b(?:AND|OR|NOT)\b", condition, re.IGNORECASE):
+                raise ValueError(f"Unsupported compound transition '{condition}'")
+            parts = condition.split(maxsplit=3)
+            if parts and parts[0] in ("Level", "Temp"):
+                if len(parts) != 4 or parts[2] not in _COMPARISONS:
+                    raise ValueError(f"Invalid sensor transition '{condition}'")
+                _sensor_threshold(parts[1], parts[3])
+
+
+def main(proc, mtps):
+    # Direct callers may supply an iterable without using build_execution_procedure.
+    proc = list(proc)
+    _check_transitions(proc)
+    active_step = None
+    started = {}
+    with opc.communication_scope():
+        for item in proc:
+            if isinstance(item, list):
+                continue  # Parallel execution is not implemented.
+            element = item[0] if isinstance(item, tuple) else item
+            seq.drawSequenceDiagram(element, proc)
+            if isinstance(item, dict):
+                name = (item["bml"].getName() or item["bml"].getId()) if item.get("bml") else "(unknown step)"
+                if item["inst"] is None:
+                    if getattr(item["bml"], "acts", None) or getattr(item["bml"], "retype", None) == "Operation":
+                        raise ValueError(f"Step '{name}' has no mapped MTP procedure")
+                    active_step = None
+                    _log(f"[EXEC] Skipping step '{name}': no mapped MTP procedure (inst is None).")
+                    continue
+                if item.get("mtp") is None:
+                    raise ConnectionError(f"OPC UA Connection Failed: no MTP mapping for step '{name}'.")
+                source = getattr(item["mtp"], "source_file", "")
+                _log(f"[EXEC] Running step '{name}' (procId='{item['inst'].id}'), source='{source}'.")
+                try:
+                    _trace(f"Step '{name}' PEA={item['mtp'].name} procedure={item['inst'].procId}")
+                    _start_step(item)
+                    started[_service_key(item)] = item
+                except ConnectionError as exc:
+                    raise ConnectionError(f"Step '{name}', service '{item['inst'].serviceId}': {exc}") from exc
+                active_step = item
             else:
-                # draw sequence diagram
-                draw_item = p[0] if isinstance(p, tuple) else p
-                seq.drawSequenceDiagram(draw_item, proc)
-
-                # execute step
-                if type(p) is dict:
-                    # simple step
-                    if p['inst'] is None:
-                        step_name = (p['bml'].getName() or p['bml'].getId()) if p.get('bml') else '(unknown step)'
-                        _log(f"[EXEC] Skipping step '{step_name}': no mapped MTP procedure (inst is None).")
-                        # either initial or end step
-                        continue
+                cond = element.cond
+                _log(f"[EXEC] Transition {cond}")
+                if cond == "True":
+                    continue
+                parts = cond.split(maxsplit=3)
+                if parts[0] not in ("Level", "Temp", "Step"):
+                    continue
+                kind, inst, comparison, value = parts
+                try:
+                    if kind == "Step":
+                        finished = _step_transition(started, inst, value)
                     else:
-                        # fetch service, procedure and parameters
-                        global url
-                        global ns
-                        if p.get('mtp') is None:
-                            step_name = (p['bml'].getName() or p['bml'].getId()) if p.get('bml') else '(unknown step)'
-                            _log(f"[EXEC] Step '{step_name}' has no MTP module mapping; cannot execute.")
-                            raise ConnectionError("OPC UA Connection Failed: no MTP mapping for step.")
+                        _sensor_transition(item[1], inst, comparison, value, active_step)
+                        finished = active_step
+                    if finished is not None:
+                        del started[_service_key(finished)]
+                        if finished is active_step:
+                            active_step = None
+                except ConnectionError as exc:
+                    raise ConnectionError(f"Transition '{cond}': {exc}") from exc
 
-                        src_file = getattr(p['mtp'], "source_file", "")
-                        step_name = (p['bml'].getName() or p['bml'].getId()) if p.get('bml') else '(unknown step)'
-                        proc_id = p['inst'].id if p.get('inst') else ''
-                        _log(f"[EXEC] Running step '{step_name}' (procId='{proc_id}'), source='{src_file}'.")
-                        nsid = p["mtp"].nsid
-                        if url != p['mtp'].url or nsid is None:
-                            url = p['mtp'].url
-                            ns = p['mtp'].ns
-                            if p["mtp"].nsid is None:
-                                try:
-                                    p["mtp"].nsid = asyncio.run(getNamespaceId(opcurl=url, ns=ns))
-                                except Exception as e:
-                                    detail = f"source={src_file}, url={url}, ns={ns}" if src_file or url or ns else str(e)
-                                    raise ConnectionError(f"OPC UA Connection Failed: {detail}") from e
-                            nsid = p["mtp"].nsid
-                            #ns = asyncio.run(getNamespace(opcurl=url))
-                        service:mtp.Service = p['mtp'].getService(p['inst'].serviceId)
-                        procedure:mtp.Procedure = p['inst']
-                        params:list[mtp.Instance] = p['params']
 
-                        # set service to automatic mode
-                        setOperationMode(opcurl=url, mode="aut", nsIndex=nsid, service=service)
-                        # check if mode has been set
-                        _log(f"[EXEC] Waiting for automatic mode on service '{service.name}'...")
-                        _wait_until(
-                            lambda: checkAutomaticMode(opcurl=url, nsIndex=nsid, service=service),
-                            timeout_s=30,
-                            sleep_s=0.5,
-                            timeout_msg=f"[EXEC] Timeout waiting for automatic mode on service '{service.name}'."
-                        )
-                        
-                        # set procedure
-                        setProcedure(opcurl=url, mode="aut", nsIndex=nsid, service=service, procId=procedure.procId)
-
-                        # set paramaters
-                        for par in params:
-                            changeParameterValue(opcurl=url, mode="aut", nsIndex=nsid, service=service, param=par[0], value=int(par[1]))
-
-                        # check current State
-                        currState = checkCurrentState(opcurl=url, nsIndex=nsid, service=service)
-
-                        if currState == 16:
-                            # idle, start service
-                            startService(opcurl=url, mode="aut", nsIndex=nsid, service=service)
-                        elif currState == 131072:
-                            # completed, reset and start
-                            resetService(opcurl=url, mode="aut", nsIndex=nsid, service=service)
-                            startService(opcurl=url, mode="aut", nsIndex=nsid, service=service)
-                        elif currState == 512:
-                            # aborted, abort
-                            return
-                        elif currState == 4:
-                            # stopped, abort
-                            return
-                        
-                        # short sleep
-                        time.sleep(0.5)
-
-                        # status monitoring
-#                         statuses = statusMonitoring(peas=mtps, url=url, idx=nsid)
-#                         
-#                         with open(filename, 'a', newline='') as csvfile:
-#                             writer = csv.writer(csvfile)
-#                             if firstStepFlag == True:
-#                                 writer.writerow(headers)
-#                                 firstStepFlag = False
-#                             rowToWrite = []
-#                             for head in headers:
-#                                 for s in statuses:
-#                                     if s["Name"] == head:
-#                                         if head == "Time":
-#                                             rowToWrite.append(time.asctime(s["Value"]))
-#                                         else:
-#                                             rowToWrite.append(s["Value"])
-#                                         break
-#                                 else:
-#                                     rowToWrite.append("NaN")
-#                             writer.writerow(rowToWrite)
-                else:
-                    # simple transition
-                    # fetch keyword, instance, operator and value
-                    if type(p) is tuple:
-                        cond:str = p[0].cond
-                    else:
-                        cond: str = p.cond
-                    _log(f"[EXEC] Transition {cond}")
-                    if cond != "True":
-                        if "AND" in cond or "OR" in cond or "NOT" in cond:
-                            # To do 
-                            pass
-                        else:
-                            kw = cond[:cond.find(" ")]
-                            cond = cond[cond.find(" ")+1:]
-                            inst = cond[:cond.find(" ")]
-                            cond = cond[cond.find(" ")+1:]
-                            op = cond[:cond.find(" ")]
-                            cond = cond[cond.find(" ")+1:]
-                            value = cond
-                    else:
-                        kw = cond
-
-                    # check condition
-                    if kw == "True":
-                        # move on
-                        pass
-                    elif kw == "Level":
-                        # get sensor instance
-                        sens = p[1].getInstanceByName(inst)
-                        # get sensor value
-                        sensval = readSensorValue(url, nsid, sens)
-                        match(op):
-                            case ">=":
-                                while(sensval < float(value)):
-                                    sensval = readSensorValue(url, nsid, sens)
-                            case ">":
-                                while(sensval <= float(value)):
-                                    sensval = readSensorValue(url, nsid, sens)
-                            case "==":
-                                while(sensval != float(value)):
-                                    sensval = readSensorValue(url, nsid, sens)
-                            case "<=":
-                                while(sensval > float(value)):
-                                    sensval = readSensorValue(url, nsid, sens)
-                            case "<":
-                                while(sensval >= float(value)):
-                                    sensval = readSensorValue(url, nsid, sens)
-                        if procedure.compl:
-                            # procedure is self completing, stop service
-                            stopService(url, "aut", nsid, service)
-                        else:
-                            # complete service
-                            completeService(url, "aut", nsid, service)
-                        _log(f"[EXEC] Waiting for service '{service.name}' to complete/stop...")
-                        _wait_until(
-                            lambda: (checkCurrentState(opcurl=url, nsIndex=nsid, service=service) in (131072, 4)),
-                            timeout_s=60,
-                            sleep_s=0.5,
-                            timeout_msg=f"[EXEC] Timeout waiting for service '{service.name}' to complete/stop."
-                        )
-                        # reset service
-                        resetService(url, "aut", nsid, service)
-                    elif kw == "Temp":
-                        # to do
-                        # get sensor instance
-                        sens = p[1].getInstanceByName(inst)
-                        # get sensor value
-                        sensval = readSensorValue(url, nsid, sens)
-                        match(op):
-                            case ">=":
-                                while(sensval < float(value)):
-                                    sensval = readSensorValue(url, nsid, sens)
-                            case ">":
-                                while(sensval <= float(value)):
-                                    sensval = readSensorValue(url, nsid, sens)
-                            case "==":
-                                while(sensval != float(value)):
-                                    sensval = readSensorValue(url, nsid, sens)
-                            case "<=":
-                                while(sensval > float(value)):
-                                    sensval = readSensorValue(url, nsid, sens)
-                            case "<":
-                                while(sensval >= float(value)):
-                                    sensval = readSensorValue(url, nsid, sens)
-                        if procedure.compl:
-                            # procedure is self completing, stop service
-                            stopService(url, "aut", nsid, service)
-                        else:
-                            # complete service
-                            completeService(url, "aut", nsid, service)
-                        _log(f"[EXEC] Waiting for service '{service.name}' to complete/stop...")
-                        _wait_until(
-                            lambda: (checkCurrentState(opcurl=url, nsIndex=nsid, service=service) in (131072, 4)),
-                            timeout_s=60,
-                            sleep_s=0.5,
-                            timeout_msg=f"[EXEC] Timeout waiting for service '{service.name}' to complete/stop."
-                        )
-                        # reset service
-                        resetService(url, "aut", nsid, service)
-                    elif kw == "Material":
-                        # already checked, move on
-                        pass
-                    elif kw == "Step":
-                        # fetch the step
-                        step = next((s for s in _iter_proc_items(proc) if isinstance(s, dict) and (s['bml'].getName() == inst or s['bml'].getId() == inst or s['bml'].name == inst)), None)
-                        if step is None:
-                            # no matching step found; abort transition handling
-                            return
-                        service = step['mtp'].getService(step['inst'].serviceId)
-                        
-                        # check step state
-                        if value == "Idle":
-                            _log(f"[EXEC] Waiting for step '{inst}' to become Idle...")
-                            _wait_until(
-                                lambda: checkCurrentState(opcurl=url, nsIndex=nsid, service=service) == 16,
-                                timeout_s=60,
-                                sleep_s=0.5,
-                                timeout_msg=f"[EXEC] Timeout waiting for step '{inst}' to become Idle."
-                            )
-                        elif value == "Paused":
-                            _log(f"[EXEC] Waiting for step '{inst}' to become Paused...")
-                            _wait_until(
-                                lambda: checkCurrentState(opcurl=url, nsIndex=nsid, service=service) == 32,
-                                timeout_s=60,
-                                sleep_s=0.5,
-                                timeout_msg=f"[EXEC] Timeout waiting for step '{inst}' to become Paused."
-                            )
-                        elif value == "Held":
-                            _log(f"[EXEC] Waiting for step '{inst}' to become Held...")
-                            _wait_until(
-                                lambda: checkCurrentState(opcurl=url, nsIndex=nsid, service=service) == 2048,
-                                timeout_s=60,
-                                sleep_s=0.5,
-                                timeout_msg=f"[EXEC] Timeout waiting for step '{inst}' to become Held."
-                            )
-                        elif value == "Completed":
-                            while(True):
-                                if checkCurrentState(opcurl=url, nsIndex=nsid, service=service) == 131072:
-                                    break
-                                elif checkCurrentState(opcurl=url, nsIndex=nsid, service=service) == 4:
-                                    # user check
-                                    inp = input(f"Step {step.name} has STOPPED. Reset? y/n")
-                                    if inp.lower() == "y":
-                                        resetService(opcurl=url, mode="aut", nsIndex=nsid, service=service)
-                                    return
-                                elif checkCurrentState(opcurl=url, nsIndex=nsid, service=service) == 512:
-                                    # user check
-                                    inp = input(f"Step {step.name} has ABORTED. Reset? y/n")
-                                    if inp.lower() == "y":
-                                        resetService(opcurl=url, mode="aut", nsIndex=nsid, service=service)
-                                    return
-                            # reset state
-                            resetService(opcurl=url, mode="aut", nsIndex=nsid, service=service)
-
-                            # set all parameters to default
-                            params = []
-                            # for par in step['inst'].params:
-                            #     changeParameterValue(opcurl=url, mode="aut", nsIndex=nsid, service=service, param=par, value=int(par.default))
-                            for par in params:
-                                changeParameterValue(opcurl=url, mode="aut", nsIndex=nsid, service=service, param=par, value=int(par.default))
-                        elif value == "Stopped":
-                            while(True):
-                                if checkCurrentState(opcurl=url, nsIndex=nsid, service=service) == 4:
-                                    break
-                        elif value == "Aborted":
-                            while(True):
-                                if checkCurrentState(opcurl=url, nsIndex=nsid, service=service) == 512:
-                                    break
-    
 def _normalize_proc_id(proc_id: str) -> str:
     if ":" in proc_id:
         return proc_id.rsplit(":", 1)[-1]
@@ -671,15 +742,6 @@ def _map_params(mtp_proc, bml_elem):
     return params
 
 
-def _iter_proc_items(proc: list):
-    for p in proc:
-        if isinstance(p, list):
-            for sub in p:
-                yield sub
-        else:
-            yield p
-
-
 def build_execution_procedure(recipe_files=None, mtp_files=None):
     mtps = mtp.getMtps(input_files=mtp_files) if mtp_files else mtp.getMtps()
     proc = []
@@ -704,6 +766,7 @@ def build_execution_procedure(recipe_files=None, mtp_files=None):
                 if isinstance(converted, dict) and converted.get("mtp"):
                     last_step_mtp = converted["mtp"]
 
+    _check_transitions(proc)  # Reject before run_from_files starts the recorder.
     return proc, mtps
 
 
@@ -756,6 +819,7 @@ def run_from_files(mtp_files=None, recipe_files=None, logger=None, recording_ena
     except BaseException as exc:
         recipe_status = "failed"
         recipe_error = exc
+        _trace(f"Recipe failed: {type(exc).__name__}: {exc}")
         raise
     finally:
         if recorder is not None:
