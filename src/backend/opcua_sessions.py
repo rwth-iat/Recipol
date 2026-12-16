@@ -13,8 +13,11 @@ from asyncua import Client, ua
 REQUEST_TIMEOUT = 4.0 # Corresponds to the client default of the asyncua version in use. Limits namespace queries, reads, type queries and writes individually, as well as the disconnect attempt per client.
 CONNECT_TIMEOUT = 10.0 # Total budget for TCP establishment, SecureChannel and activation. Multiple protocol steps are allocated more time collectively than a single request.
 POLL_INTERVAL = 0.5 # Adopts the existing interval for throttled state queries. A maximum of two retry queries per second per waiting condition, plus UA runtime. 
-MODE_TIMEOUT = 30.0 # Existing limits for automatic mode or Idle, Paused, Held, and the response following a sensor-triggered Stop/Complete.
-STATE_TIMEOUT = 60.0 # Existing limits for automatic mode or Idle, Paused, Held, and the response following a sensor-triggered Stop/Complete.
+COMMAND_POLL_INTERVAL = 0.05  # Short PEA handshakes, independent of process polling.
+COMMAND_ENABLE_TIMEOUT = 30.0
+COMMAND_ACK_TIMEOUT = 5.0
+MODE_TIMEOUT = 30.0  # Mode, source and procedure feedback, per request.
+STATE_TIMEOUT = 60.0  # Command effects and bounded recipe state transitions.
 PROCESS_TIMEOUT = None # By default, there is no overall duration limit for waiting for the end of a process, an expected ‘Stopped’ or ‘Aborted’ status, or a sensor threshold. A project-specific value in seconds limits the individual wait condition. The communication limits still apply.
 
 _current = local()
@@ -127,9 +130,14 @@ class _Worker:
     def __exit__(self, exc_type, exc, tb):
         if self.loop is not None:
             try:
-                self.loop.post(self._close(exc_type, exc, tb))
-            finally:
-                self.loop.stop()
+                try:
+                    self.loop.post(self._close(exc_type, exc, tb))
+                finally:
+                    self.loop.stop()
+            except Exception:
+                if exc_type is None:
+                    raise
+                logging.getLogger(__name__).exception("OPC UA worker cleanup after execution failure")
 
     async def _invoke(self, operation, args, kwargs):
         self.pending = asyncio.current_task()

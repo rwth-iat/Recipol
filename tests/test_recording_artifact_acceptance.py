@@ -1,4 +1,4 @@
-from pathlib import Path
+from synthetic_data import catalog_files, uid
 
 from src.backend.control import build_execution_procedure
 from src.backend.opcua_recording import (
@@ -7,26 +7,12 @@ from src.backend.opcua_recording import (
 )
 
 
-ARTIFACTS = Path(__file__).resolve().parents[1] / "artifacts"
-MTP_FILES = [
-    ARTIFACTS / "2025-11-18-HC10_MTP_V3.0.0.aml",
-    ARTIFACTS / "2025-11-10-HC20_MTP_V1.0.0.aml",
-    ARTIFACTS / "2026-06-12_HC30_Conveying_V3.aml",
-]
-RECIPE_FILES = [
-    ARTIFACTS
-    / "2026-06-12_BatchML_MasterRecipe1_Extended_HC30_mit_HC20StirrDur.xml"
-]
-COMPACT_RECIPE_FILES = [
-    ARTIFACTS / "2026-04-26_BatchML_MasterRecipe1_mit_HC20StirrDur.xml"
-]
-COMPACT_MTP_FILES = MTP_FILES[:2]
-
-
-def test_real_recipe_selects_only_its_executable_procedure_signals(tmp_path):
+def test_recipe_selects_only_its_executable_procedure_signals(tmp_path):
+    recipe, mtp_files = catalog_files(tmp_path, extended=True)
+    recipe_files = [recipe]
     procedure, mtps = build_execution_procedure(
-        recipe_files=RECIPE_FILES,
-        mtp_files=MTP_FILES,
+        recipe_files=recipe_files,
+        mtp_files=mtp_files,
     )
     executable_steps = [
         step
@@ -40,15 +26,15 @@ def test_real_recipe_selects_only_its_executable_procedure_signals(tmp_path):
     assert len(executable_steps) == 6
     assert len({id(step["mtp"]) for step in executable_steps}) == 3
     assert {step["mtp"].name for step in executable_steps} == {
-        "2025-11-10-HC20-MTP",
-        "2025-11-18-HC10_MTP",
-        "2026-06-12-HC30-MTP",
+        "Lumen",
+        "Opal",
+        "Kite",
     }
     assert sum(len(step["inst"].params) for step in executable_steps) == 34
 
     manager = OpcUaRecordingManager(
         procedure=procedure,
-        recipe_files=RECIPE_FILES,
+        recipe_files=recipe_files,
         logger=lambda _message: None,
         output_path=tmp_path / "lastRecord.csv",
     )
@@ -57,16 +43,17 @@ def test_real_recipe_selects_only_its_executable_procedure_signals(tmp_path):
 
     assert executable_step_count == 6
     assert len(signals) == 30
-    assert len(signals) + 2 == 32
+    manager.signals = signals
+    assert len(manager._history_header()) == 32
     assert len({signal.key for signal in signals}) == 30
     assert [signal.signal_id for signal in signals] == [
         f"S{index:03d}" for index in range(1, 31)
     ]
     assert len({signal.column_name for signal in signals}) == 30
     assert {signal.module_name for signal in signals} == {
-        "2025-11-10-HC20-MTP",
-        "2025-11-18-HC10_MTP",
-        "2026-06-12-HC30-MTP",
+        "Lumen",
+        "Opal",
+        "Kite",
     }
     assert {(signal.signal_type, signal.channel) for signal in signals} == {
         ("ProcessValueOut", "V"),
@@ -97,23 +84,37 @@ def test_real_recipe_selects_only_its_executable_procedure_signals(tmp_path):
 
     assert {signal.key for signal in signals} == allowed_nodes
 
-    assert _recipe_metadata(RECIPE_FILES) == {
-        "recipe_id": "MasterRecipe_1",
-        "recipe_version": "1.0.0",
-        "product_id": "StirredHeatedWater",
+    assert [step["inst"].name for step in executable_steps] == [
+        "Prime", "Polish", "Dry", "Sort", "Pack", "Ship"
+    ]
+    assert [step["inst"].procId for step in executable_steps] == [7, 8, 7, 7, 8, 9]
+    assert not {"Unselected", "Blind"} & {s.signal_name for s in signals}
+    note = next(s for s in signals if s.signal_name == "RunNote")
+    assert note.step_ids == {"001", "002"}
+    assert note.procedure_ids == {uid("Prime"), uid("Polish")}
+    assert next(s for s in signals if s.signal_name == "Quality").step_ids == {"004", "005", "006"}
+    assert {s.module_name for s in signals if s.node_address == "Bench.Probe.V"} == {"Opal", "Kite"}
+    assert {s.namespace for s in signals} == {"urn:example:Lumen", "urn:example:Opal", "urn:example:Kite"}
+
+    assert _recipe_metadata(recipe_files) == {
+        "recipe_id": "TrialIndigo",
+        "recipe_version": "3.7",
+        "product_id": "IndigoSample",
     }
 
 
 def test_compact_recipe_catalog_contains_runtime_signals_and_recipe_parameters(
     tmp_path,
 ):
+    recipe, mtp_files = catalog_files(tmp_path)
+    recipe_files = [recipe]
     procedure, mtps = build_execution_procedure(
-        recipe_files=COMPACT_RECIPE_FILES,
-        mtp_files=COMPACT_MTP_FILES,
+        recipe_files=recipe_files,
+        mtp_files=mtp_files,
     )
     manager = OpcUaRecordingManager(
         procedure=procedure,
-        recipe_files=COMPACT_RECIPE_FILES,
+        recipe_files=recipe_files,
         logger=lambda _message: None,
         output_path=tmp_path / "lastRecord.csv",
     )
@@ -137,21 +138,22 @@ def test_compact_recipe_catalog_contains_runtime_signals_and_recipe_parameters(
     set_temperature = next(
         parameter
         for parameter in parameters
-        if parameter.parameter_name == "HC10_Set_Temp_Heating"
+        if parameter.parameter_name == "AirTarget"
     )
     assert set_temperature.step_id == "003"
-    assert set_temperature.module_name == "2025-11-18-HC10_MTP"
-    assert set_temperature.configured_value == "21"
-    assert set_temperature.unit == "Grad Celsius"
+    assert set_temperature.module_name == "Opal"
+    assert set_temperature.configured_value == "37"
+    assert set_temperature.unit == "degC"
     assert all(
-        parameter.parameter_name != "HC10_Duration_Heating"
+        parameter.parameter_name != "Unassigned"
         for parameter in parameters
     )
 
+    assert any(s.signal_name == "Unassigned" for s in signals)
     temperature_signal = next(
-        signal for signal in signals if signal.signal_name == "HC10_TempView_T10"
+        signal for signal in signals if signal.signal_name == "Probe"
     )
     assert temperature_signal.step_ids == {"003"}
     assert temperature_signal.procedure_ids == {
-        "888136a9-c795-41c2-970c-169fa9852d22"
+        uid("Dry")
     }

@@ -7,6 +7,7 @@ from xml.etree import ElementTree as ET
 
 import pytest
 
+from synthetic_data import catalog_files, uid
 from src.backend import b2mmlparser, control
 
 
@@ -241,21 +242,16 @@ def test_formula_assignments_do_not_leak_between_master_recipes():
 def test_conflicts_abort_before_recipe_execution(tmp_path, monkeypatch):
     path = _write_recipe(tmp_path, _recipe(formula=[_parameter()], first=[_parameter("30")]))
     execute = Mock()
-    monkeypatch.setattr(control.mtp, "getMtps", lambda **kwargs: [])
+    _, mtp_files = catalog_files(tmp_path)
     monkeypatch.setattr(control, "main", execute)
     with pytest.raises(ValueError, match="conflicting parameter assignments"):
-        control.run_from_files(recipe_files=[str(path)])
+        control.run_from_files(recipe_files=[str(path)], mtp_files=mtp_files)
     execute.assert_not_called()
 
 
 @pytest.mark.parametrize("mode", ["local", "both"])
-def test_real_recipe_maps_the_same_mtp_values_with_local_assignments(tmp_path, mode):
-    artifacts = Path(__file__).resolve().parents[1] / "artifacts"
-    original = artifacts / "2026-04-26_BatchML_MasterRecipe1_mit_HC20StirrDur.xml"
-    mtp_files = [
-        artifacts / "2025-11-18-HC10_MTP_V3.0.0.aml",
-        artifacts / "2025-11-10-HC20_MTP_V1.0.0.aml",
-    ]
+def test_recipe_maps_the_same_mtp_values_with_local_assignments(tmp_path, mode):
+    original, mtp_files = catalog_files(tmp_path)
     root = ET.parse(original).getroot()
     master = root.find(Q + "MasterRecipe")
     formula = master.find(Q + "Formula")
@@ -278,6 +274,11 @@ def test_real_recipe_maps_the_same_mtp_values_with_local_assignments(tmp_path, m
 
     expected = mapped_values(original)
     assert sum(len(parameters) for _, parameters in expected) == 6
+    assert expected == [
+        ("001:" + uid("Prime"), [(uid("Lumen/Stroke"), "41"), (uid("Lumen/Count"), "13")]),
+        ("002:" + uid("Polish"), [(uid("Lumen/Pitch"), "17"), (uid("Lumen/Cycles"), "26")]),
+        ("003:" + uid("Dry"), [(uid("Opal/AirTarget"), "37"), (uid("Opal/Speed"), "73")]),
+    ]
     assert mapped_values(changed) == expected
 
 
