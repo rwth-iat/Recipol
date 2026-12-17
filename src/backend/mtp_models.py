@@ -6,6 +6,11 @@ class Instance:
         self.id = id # ID of the instance
         # Full AML path (e.g. ".../ProcessValueOut") used to classify parameter nodes in UI.
         self.ref_base_system_unit_path = None
+        self.data_assembly_path = None
+        # A service or procedure link and its underlying assembly have distinct IDs.
+        self.element_id = None
+        self.element_name = None
+        self.element_refid = None
         # Derived short type from path tail (e.g. ProcessValueOut).
         self.parameter_type = None
         self.refid = None # refID of the instance
@@ -123,6 +128,7 @@ class Procedure:
     def __init__(self, name:str, id:str):
         self.name = name # name of the procedure
         self.id = id # id of the procedure
+        self.element_id = None
         self.params = [] # list of parameters of the procedure
         self.compl = None # flag that says if procedure is self completing or not
         self.procId = None # procedure ID
@@ -157,6 +163,7 @@ class Service:
         self.refid = "" # refid of the service
         self.paramElem = {} # param elems of the service
         self.procs = [] # the procedures under the service
+        self.config_params: list[Instance] = []
 
     def __str__(self):
         return f"Name: {self.name}, ID: {self.id}, RefID: {self.refid}\nparamElem: {self.paramElem}\nProcedures: {self.procs}"
@@ -243,6 +250,7 @@ class HMI:
 class Pea:
     def __init__(self):
         self.name = "" # name of the mtp
+        self.id = None  # ModuleTypePackage InternalElement ID
         self.insts:list[Instance] = [] # list of instances
         self.sensacts = [] # list of sensors and actuators
         self.procs = [] # list of procedures
@@ -251,7 +259,7 @@ class Pea:
         self.ns = "" # namespace of the opc ua server
         self.nsid = None # index of the opc namespace
         self.hmis:list[HMI] = [] # list of the hmi representation(s) of the PEA
-        self.source_file = "" # source AML file path
+        self.source_file = "" # original AML or MTP file path
 
     def __str__(self):
         descr = f"{self.name}\nInstances:"

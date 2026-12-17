@@ -4,6 +4,7 @@ from PyQt6.QtCore import QThread, pyqtSignal
 # from Code.Recipol.mtpparser import getMtps
 # from Code.Recipol.orchestration import getProcedure
 from backend import getMtps, getProcedure
+from backend.mtp_parser import validate_selection
 
 
 class Worker(QThread):
@@ -13,7 +14,7 @@ class Worker(QThread):
 
     def __init__(self, mtp_files, recipe_files=None):
         super().__init__()
-        self.files = mtp_files  # Absolute .aml file path list selected in UI
+        self.files = mtp_files  # Original .aml or .mtp paths selected in UI
         self.total_mtp_files = len(mtp_files)
         self.recipe_files = recipe_files or []  # Absolute .xml recipe file path list
         self.mtp_results = []
@@ -52,6 +53,15 @@ class Worker(QThread):
                 # Progress is based on successful files only.
                 self.progress_signal.emit(int(success_files / total_files * 100))
 
+            try:
+                validate_selection(self.mtp_results)
+            except ValueError as exc:
+                self.log_signal.emit(f"Ambiguous MTP selection: {exc}")
+                self.failed_files = list(self.files)
+                self.mtp_results.clear()
+                success_files = 0
+                self.progress_signal.emit(0)
+
             if self.failed_files:
                 self.log_signal.emit(
                     f"Completed with issues: {success_files}/{total_files} files succeeded, "
@@ -64,7 +74,10 @@ class Worker(QThread):
             self.progress_signal.emit(100)
             self.log_signal.emit("No MTP files selected. Skipping MTP parsing.")
 
-        if self.recipe_files:
+        if self.recipe_files and self.failed_files:
+            self.log_signal.emit("Skipping SFC generation because the MTP selection is incomplete.")
+            self.failed_recipe_files = list(self.recipe_files)
+        elif self.recipe_files:
             self.log_signal.emit("Generating SFC from selected Recipe file(s)...")
             for recipe in self.recipe_files:
                 try:

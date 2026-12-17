@@ -1,10 +1,10 @@
-"""Issue 8. A single-writer PEA driven by a deterministic monotonic test clock."""
+"""A single-writer PEA driven by a deterministic monotonic test clock."""
 
 from types import SimpleNamespace
 
 import pytest
 
-from synthetic_data import Signal, write_module, write_recipe
+from synthetic_data import Signal, write_module, write_package, write_recipe
 from src.backend import control
 from src.backend import opcua_sessions as opc
 from src.backend.b2mmlparser import Element
@@ -132,6 +132,31 @@ def plant(monkeypatch):
     monkeypatch.setattr(opc, "write", sim.write)
     monkeypatch.setattr(opc, "PROCESS_TIMEOUT", 10)
     return sim
+
+
+def test_packaged_module_with_descriptionless_step_and_service_setting(tmp_path, plant):
+    module = write_module(
+        tmp_path, "Arc", [("Spin", 2, True, [Signal("Turns", "ProcedureParameter", "VOut")])],
+        endpoint=URL, channels=CHANNELS,
+        config=[("Offset", "DIntServParam", {"VExt": 8, "ApplyExt": None, "StateAutOp": None})],
+    )
+    recipe = write_recipe(tmp_path, [(None, "Spin", "Step S2 is Completed")],
+                          [(1, "Arc/Turns", "13", "count"), (1, "Arc/Offset", "77", "count")])
+    control.run_from_files([write_package(module)], [recipe])
+    assert plant.cycles == [2]
+    assert plant.history == [STARTING, EXECUTE, COMPLETED, RESETTING, IDLE]
+    assert plant.commands == [("CommandExt", 4), ("CommandExt", 2)]
+    assert plant.values["Bench.Turns.VExt"] == 13
+    assert not any(node.startswith("Config.") for node, *_ in plant.writes)
+
+
+def test_unresolved_step_reference_stops_execution(tmp_path, plant):
+    module = write_module(tmp_path, "Arc", [("Spin", 2, True, [])], endpoint=URL, channels=CHANNELS)
+    recipe = write_recipe(tmp_path, [(None, "Spin", "Step Missing is Completed"),
+                                     ("Later", "Spin", "True")])
+    with pytest.raises(ValueError, match="unique started step 'Missing'"):
+        control.run_from_files([write_package(module)], [recipe])
+    assert plant.cycles == [2]
 
 
 @pytest.mark.parametrize("reset", [(0.01, 0.039), (0.4, 0.1)])

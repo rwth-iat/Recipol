@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from uuid import NAMESPACE_URL, uuid5
 from xml.etree import ElementTree as ET
+from zipfile import ZIP_DEFLATED, ZipFile
 
 
 def uid(label):
@@ -23,11 +24,11 @@ def _attribute(parent, name, value):
 
 
 def write_module(tmp_path, name, procedures, *, endpoint="opc.tcp://127.0.0.1:49101/",
-                 namespace=None, channels=(), sensors=()):
+                 namespace=None, channels=(), sensors=(), config=()):
     """One service. Each procedure tuple supplies name, ID, self-completion and signals."""
-    root = ET.Element("CAEXFile", xmlns="http://www.dke.de/CAEX")
+    root = ET.Element("CAEXFile", xmlns="http://www.dke.de/CAEX", FileName="design.aml")
     hierarchy = ET.SubElement(root, "InstanceHierarchy", Name="ModuleTypePackage")
-    module = ET.SubElement(hierarchy, "InternalElement", Name=name)
+    module = ET.SubElement(hierarchy, "InternalElement", Name=name, ID=uid("module/" + name))
     communication = ET.SubElement(module, "InternalElement", Name="CommunicationSet")
     instances = ET.SubElement(communication, "InternalElement", Name="InstanceList")
     sources = ET.SubElement(communication, "InternalElement", Name="SourceList")
@@ -39,9 +40,12 @@ def write_module(tmp_path, name, procedures, *, endpoint="opc.tcp://127.0.0.1:49
         return ET.SubElement(instances, "InternalElement", Name=label, ID=uid(f"{name}/{label}"),
                              RefBaseSystemUnitPath=f"MTPDataObjectSUCLib/DataAssembly/{kind}")
 
-    def bind(item, key, address, access):
+    def bind(item, key, address, access, default=None):
         ref = uid(f"{item.get('ID')}/{key}")
-        _attribute(item, key, ref)
+        attr = ET.SubElement(item, "Attribute", Name=key, AttributeDataType="xs:IDREF")
+        if default is not None:
+            ET.SubElement(attr, "DefaultValue").text = str(default)
+        ET.SubElement(attr, "Value").text = ref
         interface = ET.SubElement(server, "ExternalInterface", ID=ref, Name=address)
         _attribute(interface, "Identifier", address)
         _attribute(interface, "Access", access)
@@ -53,6 +57,16 @@ def write_module(tmp_path, name, procedures, *, endpoint="opc.tcp://127.0.0.1:49
     services = ET.SubElement(root, "InstanceHierarchy", Name="Services")
     service = ET.SubElement(services, "InternalElement", Name="Station", ID=uid(name + "/station"))
     _attribute(service, "RefID", panel.get("ID"))
+    for label, kind, defaults in config:
+        item = instance(label, "ServiceElement/ParameterElement/" + kind)
+        ref_id = uid(f"{name}/reference/{label}")
+        _attribute(item, "RefID", ref_id)
+        for key, default in defaults.items():
+            bind(item, key, f"Config.{label}.{key}", 3 if key == "VExt" else 1, default)
+        ref = ET.SubElement(service, "InternalElement", Name=label + "Link",
+                            ID=uid(f"{name}/config/{label}"),
+                            RefBaseSystemUnitPath="MTPServiceSUCLib/ServiceParameter/ConfigurationParameter")
+        _attribute(ref, "RefID", ref_id)
     signals = dict.fromkeys(sensors)
     for label, number, self_completing, values in procedures:
         proc = ET.SubElement(service, "InternalElement", Name=label, ID=uid("element/" + label))
@@ -70,9 +84,37 @@ def write_module(tmp_path, name, procedures, *, endpoint="opc.tcp://127.0.0.1:49
         item = instance(signal.name, kind)
         address = signal.node or f"Bench.{signal.name}.{signal.channel}"
         bind(item, signal.channel, address, signal.access)
+        if signal.kind == "ProcedureParameter":
+            for key in ("StateAutOp", "VExt", "ApplyExt"):
+                bind(item, key, f"Bench.{signal.name}.{key}", 3)
 
     path = tmp_path / f"{name}.aml"
     ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
+    return path
+
+
+def package_parts(aml, target="/Manifest.aml"):
+    return {
+        "_rels/.rels": (
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="root" Type="http://schemas.automationml.org/container/relationship/RootDocument" '
+            f'Target="{target}"/></Relationships>'
+        ),
+        "[Content_Types].xml": (
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="aml" ContentType="model/vnd.automationml+xml"/>'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '</Types>'
+        ),
+        target.lstrip("/"): aml.read_bytes(),
+    }
+
+
+def write_package(aml, *, parts=None, compression=ZIP_DEFLATED):
+    path = aml.with_suffix(".mtp")
+    with ZipFile(path, "w", compression=compression) as package:
+        for name, data in (package_parts(aml) if parts is None else parts).items():
+            package.writestr(name, data)
     return path
 
 
@@ -107,7 +149,8 @@ def write_recipe(tmp_path, steps, assignments=()):
         ET.SubElement(step, "ID").text = f"S{i+1}"
         ET.SubElement(step, "RecipeElementID").text = ref
         ET.SubElement(step, "RecipeElementVersion").text = "1.0"
-        ET.SubElement(step, "Description").text = name
+        if name is not None:
+            ET.SubElement(step, "Description").text = name
         element = ET.SubElement(master, "RecipeElement")
         ET.SubElement(element, "ID").text = ref
         ET.SubElement(element, "RecipeElementType").text = kind

@@ -1,9 +1,13 @@
 ﻿"""Main XML parsing workflow for MTP files."""
 
-from copy import deepcopy  # clone base instances so procedure-specific metadata won't pollute global instance list
-from defusedxml.ElementTree import parse
+import logging
+import math
+from copy import deepcopy
 from pathlib import Path
 
+from defusedxml.ElementTree import parse
+
+from .mtp_package import read_mtp_root
 from .mtp_models import (
     HMI,
     Instance,
@@ -36,7 +40,7 @@ def _value_or_default(node):
     if node is None:
         return None
     value = node.findtext(f"{NAMESPACE}Value")
-    if value is not None:
+    if value and value.strip():
         return value
     return node.findtext(f"{NAMESPACE}DefaultValue")
 
@@ -58,7 +62,12 @@ def _resolve_param_interfaces(inst_node, inst, interfaces_by_id):
         if channel not in inst.paramElem:
             continue
 
+        default = attr_node.findtext(f"{NAMESPACE}DefaultValue")
         interface_id = _value_or_default(attr_node)
+        # A legacy export can put the interface ID in DefaultValue itself.
+        default_is_link = default == interface_id and default in interfaces_by_id
+        has_default = default and default.strip() and not default_is_link
+        inst.paramElem[channel]["Default"] = default if has_default else None
         interface = interfaces_by_id.get(interface_id)
         if interface is None:
             continue
@@ -73,29 +82,234 @@ def _resolve_param_interfaces(inst_node, inst, interfaces_by_id):
         )
 
 
-### start main
+_SERVICE_CHANNELS = (
+    "CommandEn", "CommandExt", "CommandInt", "CommandOp", "ConfigParamApplyEn",
+    "ConfigParamApplyExt", "ConfigParamApplyInt", "ConfigParamApplyOp", "InteractAddInfo",
+    "InteractAnswerID", "InteractQuestionID", "OSLevel", "PosTextID", "ProcParamApplyEn",
+    "ProcParamApplyExt", "ProcParamApplyInt", "ProcParamApplyOp", "ProcedureCur", "ProcedureExt",
+    "ProcedureInt", "ProcedureOp", "ProcedureReq", "ReportValueFreeze", "SrcChannel", "SrcExtAct",
+    "SrcExtAut", "SrcExtOp", "SrcIntAct", "SrcIntAut", "SrcIntOp", "StateAutAct", "StateAutAut",
+    "StateAutOp", "StateChannel", "StateCur", "StateOffAct", "StateOffAut", "StateOffOp",
+    "StateOpAct", "StateOpAut", "StateOpOp",
+)
+_SERVICE = "MTPServiceSUCLib/Service"
+_PROCEDURE = _SERVICE + "/Procedure"
+_CONFIG = "MTPServiceSUCLib/ServiceParameter/ConfigurationParameter"
+_PROC_PARAM = "MTPServiceSUCLib/ServiceParameter/ProcedureParameter"
+_PROC_MEMBERS = {
+    _PROC_PARAM, "MTPServiceSUCLib/ReportValue",
+    "MTPProcessValueSUCLib/ProcessValue/ReportValue",
+    "MTPProcessValueSUCLib/ProcessValue/ProcessValueIn",
+    "MTPProcessValueSUCLib/ProcessValue/ProcessValueOut",
+    # Short forms used by older exports.
+    "MTPServiceSUCLib/ProcedureParameter", "MTPServiceSUCLib/ProcessValueIn",
+    "MTPServiceSUCLib/ProcessValueOut",
+}
+_PARAMETER_BASE = "MTPDataObjectSUCLib/DataAssembly/ServiceElement/ParameterElement"
+_PARAMETER_TYPES = {
+    "AnaServParam": "REAL", "DIntServParam": "DINT", "BinServParam": "BOOL", "StringServParam": "STRING",
+}
+_KNOWN_CLASSES = _PROC_MEMBERS | {
+    _SERVICE, _PROCEDURE, _CONFIG, "MTPServiceSUCLib/RequiredEquipment", _PARAMETER_BASE,
+    *(f"{_PARAMETER_BASE}/{name}" for name in _PARAMETER_TYPES),
+}
+
+
+def _attribute(node, name):
+    return _value_or_default(node.find(f"{NAMESPACE}Attribute[@Name='{name}']"))
+
+
+def _class_bases(root):
+    """Only explicit local CAEX inheritance establishes a vendor subtype."""
+    bases = {}
+    for library in root.findall(f"{NAMESPACE}SystemUnitClassLib"):
+        stack = [(library, library.get("Name", ""))]
+        while stack:
+            parent, prefix = stack.pop()
+            for cls in parent.findall(f"{NAMESPACE}SystemUnitClass"):
+                path = f"{prefix}/{cls.get('Name')}"
+                bases[path] = cls.get("RefBaseClassPath")
+                stack.append((cls, path))
+    return bases
+
+
+def _resolve_class(path, bases):
+    path = (path or "").strip()
+    seen = set()
+    while path not in _KNOWN_CLASSES and bases.get(path) and path not in seen:
+        seen.add(path)
+        path = bases[path]
+    return path
+
+
+def _read_limit(attr, inst, interfaces, warn):
+    """A dynamic Value links to an interface, even for numeric IDs."""
+    name = attr.get("Name")
+    default = (attr.findtext(f"{NAMESPACE}DefaultValue") or "").strip()
+    value = (attr.findtext(f"{NAMESPACE}Value") or "").strip()
+    is_link = value in interfaces or attr.get("AttributeDataType", "").split(":")[-1] == "IDREF"
+    raw = default or (None if is_link else value)
+    if not raw or (not value and raw in interfaces):
+        return
+    try:
+        number = int(raw) if name == "VUnit" else float(raw)
+        if not math.isfinite(number):
+            raise ValueError
+    except (ValueError, OverflowError):
+        warn(f"{inst.name}: invalid static {name} {raw!r}, ignored")
+        return
+    if name == "VUnit":
+        inst.unitval = number
+        inst.addUnit(getUnit(number))
+    elif name == "VMin":
+        inst.addMin(number)
+    else:
+        inst.addMax(number)
+
+
+def _dimension(node):
+    value = _value_or_default(node)
+    return int(value) if value and value.strip() else None
+
+
+def _linked_parameter(node, instances, kind, bases, warn):
+    ref = _attribute(node, "RefID")
+    base = instances.get(ref)
+    if base is None:
+        warn(f"{node.get('Name')}: missing, unknown or ambiguous parameter RefID {ref!r}")
+        return None
+    param = deepcopy(base)
+    param.element_id = node.get("ID")
+    param.element_name = node.get("Name")
+    param.element_refid = ref
+    if kind:
+        param.addRefBaseSystemUnitPath(node.get("RefBaseSystemUnitPath"))
+        param.parameter_type = kind.rsplit("/", 1)[-1]
+    if kind == _CONFIG:
+        assembly = _resolve_class(base.data_assembly_path, bases)
+        value_type = _PARAMETER_TYPES.get(assembly.rsplit("/", 1)[-1])
+        if assembly and not value_type and assembly != _PARAMETER_BASE:
+            warn(f"{node.get('Name')}: configuration RefID {ref!r} does not identify a parameter")
+            return None
+        if value_type:
+            for key in ("VReq", "VOut", "VExt", "VOp", "VInt", "VFbk"):
+                param.paramElem[key]["Type"] = value_type
+            if value_type == "DINT":
+                for key in ("VMin", "VMax", "VSclMin", "VSclMax"):
+                    param.paramElem[key]["Type"] = value_type
+        # Keep channel defaults individually, including zero and binary values.
+        param.default = next((param.paramElem[key]["Default"]
+                              for key in ("VReq", "VOut", "V", "VExt", "VOp", "VInt")
+                              if param.paramElem[key]["Default"] not in (None, "")), None)
+    return param
+
+
+def _read_services(root, mtp, health_refs, warn):
+    bases = _class_bases(root)
+    instances = {}
+    for instance in mtp.insts:
+        for key in {instance.id, instance.refid}:
+            if key:
+                instances[key] = instance if key not in instances else None
+    for node in root.findall(f"{NAMESPACE}InstanceHierarchy[@Name='Services']/{NAMESPACE}InternalElement"):
+        if _resolve_class(node.get("RefBaseSystemUnitPath"), bases) not in ("", _SERVICE):
+            warn(f"Ignoring unknown service class {node.get('RefBaseSystemUnitPath')!r}")
+            continue
+        service = Service()
+        service.name = node.get("Name")
+        service.id = node.get("ID")
+        service.refid = _attribute(node, "RefID")
+        control = instances.get(service.refid)
+        if control is None:
+            raise ValueError(f"{service.name}: unresolved service RefID {service.refid!r}")
+        service.paramElem = {key: control.paramElem[key] for key in _SERVICE_CHANNELS}
+        mtp.addService(service)
+        for child in node.findall(f"{NAMESPACE}InternalElement"):
+            kind = _resolve_class(child.get("RefBaseSystemUnitPath"), bases)
+            if kind == _CONFIG:
+                param = _linked_parameter(child, instances, kind, bases, warn)
+                if param is not None:
+                    service.config_params.append(param)
+                continue
+            if kind not in ("", _PROCEDURE):
+                warn(f"{service.name}: ignoring service child {kind!r}")
+                continue
+
+            # Pathless legacy procedures still require both a reference and a selector.
+            ref = _attribute(child, "RefID")
+            selector = (_attribute(child, "ProcedureID") or "").strip()
+            valid_ref = ref and ref.strip() and ref not in instances and (not health_refs or ref in health_refs)
+            valid_id = selector.isdecimal() and len(selector) <= 10 and 0 < int(selector) <= 0xFFFFFFFF
+            if not valid_ref or not valid_id:
+                warn(f"{child.get('Name')}: invalid procedure RefID {ref!r} or ProcedureID {selector!r}")
+                continue
+            proc = Procedure(name=child.get("Name"), id=ref)
+            proc.element_id = child.get("ID")
+            proc.serviceId = service.id
+            proc.procId = int(selector)
+            if any(other.procId == proc.procId for other in service.procs):
+                raise ValueError(f"{service.name}: duplicate ProcedureID {selector}")
+            proc.setSelfCompleting(_attribute(child, "IsSelfCompleting"))
+            service.procs.append(proc)
+            mtp.procs.append(proc)
+            for member in child.findall(f"{NAMESPACE}InternalElement"):
+                kind = _resolve_class(member.get("RefBaseSystemUnitPath"), bases)
+                if kind == "MTPServiceSUCLib/RequiredEquipment":
+                    continue
+                if kind and kind not in _PROC_MEMBERS:
+                    warn(f"{proc.name}: ignoring procedure child {kind!r}")
+                    continue
+                param = _linked_parameter(member, instances, kind, bases, warn)
+                if param is not None:
+                    proc.addParameter(param)
+
+
+def validate_selection(mtps):
+    """Disallow first-match resolution of duplicate module and procedure identities."""
+    seen = {}
+    for mtp in mtps:
+        identities = [("module", mtp.id)]
+        for proc in mtp.procs:
+            identities.extend(("procedure", key) for key in {proc.id, proc.element_id})
+        for kind, key in identities:
+            if not key:
+                continue
+            identity = (kind, key.casefold())
+            if identity in seen:
+                raise ValueError(f"Duplicate {kind} ID {key}: {seen[identity]} and {mtp.source_file}")
+            seen[identity] = mtp.source_file
+
+
 def getMtps(input_files=None, logger=None) -> list[Pea]:
     mtps:list[Pea] = []
 
     if input_files is None:
         input_files =  TESTMTPS
 
-    # parse mtp files
+    warn = logger or logging.getLogger(__name__).warning
     for file in input_files:
-        tree = parse(file)
-        root = tree.getroot()
+        path = Path(file)
+        if path.suffix.lower() == ".mtp":
+            root = read_mtp_root(path)
+        elif path.suffix.lower() == ".aml":
+            root = parse(path, forbid_dtd=True).getroot()
+        else:
+            raise ValueError(f"Unsupported MTP file format: {file}")
+
+        modules = root.findall(f"{NAMESPACE}InstanceHierarchy[@Name='ModuleTypePackage']/{NAMESPACE}InternalElement")
+        if root.tag != f"{NAMESPACE}CAEXFile" or len(modules) != 1 or not modules[0].get("Name"):
+            raise ValueError(f"Expected one CAEX ModuleTypePackage in {file}")
 
         # create mtp object
         mtp = Pea()
         mtp.source_file = str(file)
-        mtps.append(mtp)
+        mtp.id = modules[0].get("ID")
+        mtp.nameMtp(modules[0].get("Name"))
+        health_refs = set()
 
         # parse mtp
         for child in root:
             if child.tag == f"{NAMESPACE}InstanceHierarchy" and child.get("Name") == "ModuleTypePackage":
-                # fetch name of mtp
-                mtp.nameMtp(name=child.find(f"{NAMESPACE}InternalElement").get("Name"))
-
                 for gchild in child.iter(f"{NAMESPACE}InternalElement"):
                     if gchild.get("Name") == "CommunicationSet" or gchild.get("Name") == "Communication":
                         interfaces_by_id = {
@@ -109,20 +323,23 @@ def getMtps(input_files=None, logger=None) -> list[Pea]:
                             if node.get("Name") == "InstanceList" or node.get("Name") == "Instances":
                                 # parse instances
                                 for instNode in node.iter(f"{NAMESPACE}InternalElement"):
+                                    if instNode.get("RefBaseSystemUnitPath") == "MTPDataObjectSUCLib/DataAssembly/ServiceElement/ProcedureHealthView":
+                                        health_refs.update(filter(None, (instNode.get("ID"), _attribute(instNode, "RefID"))))
+                                        continue
                                     if (instNode.get("Name") == "InstanceList" or 
                                         instNode.get("Name") == "Instances" or
                                         instNode.get("RefBaseSystemUnitPath") == "MTPDataObjectSUCLib/DataAssembly/PeaElement/PeaInformationLabel" or
-                                        instNode.get("RefBaseSystemUnitPath") == "MTPDataObjectSUCLib/DataAssembly/PeaElement/WebServerUrlInfo" or
-                                        instNode.get("RefBaseSystemUnitPath") == "MTPDataObjectSUCLib/DataAssembly/ServiceElement/ProcedureHealthView"
-                                        ):    #or instNode.get("RefBaseSystemUnitPath") == "MTPDataObjectSUCLib/DataAssembly/ServiceElement/ProcedureHealthView" æŽ’é™¤äº†procedures, å› ä¸ºproceduresåœ¨serviceé‡Œæœ‰å¦å¤–çš„èŠ‚ç‚¹
+                                        instNode.get("RefBaseSystemUnitPath") == "MTPDataObjectSUCLib/DataAssembly/PeaElement/WebServerUrlInfo"
+                                        ):
                                         continue
                                     inst = Instance(name=instNode.get("Name"), id=instNode.get("ID"))
                                     # Base instance type from Communication/InstanceList layer (fallback type in UI).
                                     inst.addRefBaseSystemUnitPath(instNode.get("RefBaseSystemUnitPath"))
+                                    inst.data_assembly_path = inst.ref_base_system_unit_path
 
                                     for attrNode in instNode.iter(f"{NAMESPACE}Attribute"):
                                         if attrNode.get("Name") == "RefID":
-                                            inst.addRefId(attrNode.findtext(f"{NAMESPACE}Value"))
+                                            inst.addRefId(_value_or_default(attrNode))
                                         elif attrNode.get("Name") == "WQC":
                                             elemNode = attrNode.findtext(f"{NAMESPACE}Value")
                                             id = gchild.findtext(f".//{NAMESPACE}ExternalInterface[@ID='{elemNode}']/{NAMESPACE}Attribute[@Name='Identifier']/{NAMESPACE}Value")
@@ -378,12 +595,6 @@ def getMtps(input_files=None, logger=None) -> list[Pea]:
                                             id = gchild.findtext(f".//{NAMESPACE}ExternalInterface[@ID='{elemNode}']/{NAMESPACE}Attribute[@Name='Identifier']/{NAMESPACE}Value")
                                             inst.paramElem['VOp']['ID'] = id
                                             inst.paramElem['VOp']['Default'] = attrNode.findtext(f"{NAMESPACE}DefaultValue")
-                                        # elif attrNode.get("Name") == "VReq":
-                                        #     elemNode = attrNode.findtext(f"{NAMESPACE}Value")
-                                        #     id = gchild.findtext(f".//{NAMESPACE}ExternalInterface[@ID='{elemNode}']/{NAMESPACE}Attribute[@Name='Identifier']/{NAMESPACE}Value")
-                                        #     inst.paramElem['VReq']['ID'] = id
-                                        #     inst.paramElem['VReq']['Default'] = attrNode.findtext(f"{NAMESPACE}DefaultValue")
-                                        #     inst.default = float(attrNode.findtext(f"{NAMESPACE}DefaultValue"))
                                         elif attrNode.get("Name") == "VFbk":
                                             elemNode = attrNode.findtext(f"{NAMESPACE}Value")
                                             id = gchild.findtext(f".//{NAMESPACE}ExternalInterface[@ID='{elemNode}']/{NAMESPACE}Attribute[@Name='Identifier']/{NAMESPACE}Value")
@@ -429,26 +640,8 @@ def getMtps(input_files=None, logger=None) -> list[Pea]:
                                             id = gchild.findtext(f".//{NAMESPACE}ExternalInterface[@ID='{elemNode}']/{NAMESPACE}Attribute[@Name='Identifier']/{NAMESPACE}Value")
                                             inst.paramElem['VSclMax']['ID'] = id
                                             inst.paramElem['VSclMax']['Default'] = attrNode.findtext(f"{NAMESPACE}DefaultValue")
-                                        elif attrNode.get("Name") == "VMin":
-                                            elemNode = attrNode.findtext(f"{NAMESPACE}Value")
-                                            id = gchild.findtext(f".//{NAMESPACE}ExternalInterface[@ID='{elemNode}']/{NAMESPACE}Attribute[@Name='Identifier']/{NAMESPACE}Value")
-                                            inst.paramElem['VMin']['ID'] = id
-                                            inst.paramElem['VMin']['Default'] = attrNode.findtext(f"{NAMESPACE}DefaultValue")
-                                            inst.addMin(float(attrNode.findtext(f"{NAMESPACE}DefaultValue")))
-                                        elif attrNode.get("Name") == "VMax":
-                                            elemNode = attrNode.findtext(f"{NAMESPACE}Value")
-                                            id = gchild.findtext(f".//{NAMESPACE}ExternalInterface[@ID='{elemNode}']/{NAMESPACE}Attribute[@Name='Identifier']/{NAMESPACE}Value")
-                                            inst.paramElem['VMax']['ID'] = id
-                                            inst.paramElem['VMax']['Default'] = attrNode.findtext(f"{NAMESPACE}DefaultValue")
-                                            inst.addMax(float(attrNode.findtext(f"{NAMESPACE}DefaultValue")))
-                                        elif attrNode.get("Name") == "VUnit":
-                                            elemNode = attrNode.findtext(f"{NAMESPACE}Value")
-                                            id = gchild.findtext(f".//{NAMESPACE}ExternalInterface[@ID='{elemNode}']/{NAMESPACE}Attribute[@Name='Identifier']/{NAMESPACE}Value")
-                                            inst.paramElem['VUnit']['ID'] = id
-                                            inst.paramElem['VUnit']['Default'] = attrNode.findtext(f"{NAMESPACE}DefaultValue")
-                                            unitId = attrNode.findtext(f"{NAMESPACE}DefaultValue")
-                                            inst.unitval = int(unitId)
-                                            inst.addUnit(getUnit(int(unitId)))
+                                        elif attrNode.get("Name") in ("VMin", "VMax", "VUnit"):
+                                            _read_limit(attrNode, inst, interfaces_by_id, warn)
 
                                     # Resolve all modeled data channels uniformly.
                                     # This also supplies StringView.Text and preserves
@@ -465,92 +658,6 @@ def getMtps(input_files=None, logger=None) -> list[Pea]:
                                 # parse namespace
                                 mtp.ns = node.findtext(f".//*[@Name='Namespace']/{NAMESPACE}Value")
 
-            elif child.tag == f"{NAMESPACE}InstanceHierarchy" and child.get("Name") == "Services":
-                for gchild in child:
-                    if gchild.tag == f"{NAMESPACE}InternalElement":
-                        keys = ['CommandEn',
-                                'CommandExt',
-                                'CommandInt',
-                                'CommandOp',
-                                'ConfigParamApplyEn',
-                                'ConfigParamApplyExt',
-                                'ConfigParamApplyInt',
-                                'ConfigParamApplyOp',
-                                'InteractAddInfo',
-                                'InteractAnswerID',
-                                'InteractQuestionID',
-                                'OSLevel',
-                                'PosTextID',
-                                'ProcParamApplyEn',
-                                'ProcParamApplyExt',
-                                'ProcParamApplyInt',
-                                'ProcParamApplyOp',
-                                'ProcedureCur',
-                                'ProcedureExt',
-                                'ProcedureInt',
-                                'ProcedureOp',
-                                'ProcedureReq',
-                                'ReportValueFreeze',
-                                'SrcChannel',
-                                'SrcExtAct',
-                                'SrcExtAut',
-                                'SrcExtOp',
-                                'SrcIntAct',
-                                'SrcIntAut',
-                                'SrcIntOp',
-                                'StateAutAct',
-                                'StateAutAut',
-                                'StateAutOp',
-                                'StateChannel',
-                                'StateCur',
-                                'StateOffAct',
-                                'StateOffAut',
-                                'StateOffOp',
-                                'StateOpAct',
-                                'StateOpAut',
-                                'StateOpOp']
-
-                        inst = mtp.getInstance(instId=gchild.findtext(f"./{NAMESPACE}Attribute[@Name='RefID']/{NAMESPACE}Value"))
-                        serv = Service()
-                        serv.name = gchild.get("Name") # name of the service
-                        serv.id = gchild.get("ID") # id of the service
-                        serv.refid = gchild.findtext(f"./{NAMESPACE}Attribute[@Name='RefID']/{NAMESPACE}Value")
-                        for key in keys:
-                            serv.paramElem[key] = inst.paramElem[key]
-                        mtp.addService(serv)
-
-                        # get procedures
-                        for ggchild in gchild:
-                            if ggchild.tag == f"{NAMESPACE}InternalElement":
-                                procName = ggchild.get("Name") # name of the procedure
-                                procId = ggchild.findtext(f"./{NAMESPACE}Attribute[@Name='RefID']/{NAMESPACE}Value") # id of the procedure
-                                proc = Procedure(name=procName, id=procId)
-                                serv.procs.append(proc)
-                                mtp.procs.append(proc)
-                                proc.serviceId = serv.id
-
-                                for paramNode in ggchild:
-                                    # if paramNode.tag == f"{NAMESPACE}InternalElement":
-                                    if paramNode.tag == f"{NAMESPACE}InternalElement" and paramNode.get("RefBaseSystemUnitPath") != "MTPServiceSUCLib/RequiredEquipment":     # MODIFIED: æŠŠRefBaseSystemUnitPath="MTPServiceSUCLib/RequiredEquipment ï¼ˆsensor/actuatorï¼‰åŽ»æŽ‰
-                                        for refNode in paramNode.iter(f"{NAMESPACE}Attribute"):
-                                            if refNode.get("Name") == "RefID" and mtp.hasInstance(refNode.findtext(f"{NAMESPACE}Value")):
-                                                # get the instance the procedure refers to
-                                                baseParam = mtp.getInstance(refNode.findtext(f"{NAMESPACE}Value"))
-                                                # Keep procedure-scoped metadata (e.g. ProcessValueOut) without
-                                                # mutating the shared base instance object.
-                                                procParam = deepcopy(baseParam)
-                                                procParamPath = paramNode.get("RefBaseSystemUnitPath")
-                                                if procParamPath:
-                                                    # Parameter node path is the final type source shown in MTPViewer.
-                                                    procParam.addRefBaseSystemUnitPath(procParamPath)
-
-                                                # add the instance to the procedure's params
-                                                proc.addParameter(procParam)
-                                    elif paramNode.tag == f"{NAMESPACE}Attribute" and paramNode.get("Name") == "IsSelfCompleting":
-                                        proc.setSelfCompleting(paramNode.findtext(f"{NAMESPACE}Value"))
-                                    elif paramNode.tag == f"{NAMESPACE}Attribute" and paramNode.get("Name") == "ProcedureID":
-                                        proc.procId = int(paramNode.findtext(f"{NAMESPACE}Value"))
-
             elif child.tag == f"{NAMESPACE}InstanceHierarchy" and child.get("Name") == "HMI":
                 # parse HMI Information for HC10/HC2040
                 children = child.findall(".//*[@RefBaseSystemUnitPath='MTPHMISUCLib/Picture']")
@@ -565,16 +672,10 @@ def getMtps(input_files=None, logger=None) -> list[Pea]:
                         if gchild.tag == f"{NAMESPACE}Attribute":
                             # width
                             if gchild.get("Name") == "Width":
-                                if int(gchild.findtext(f"{NAMESPACE}Value")) is not None:
-                                    hmi.width = int(gchild.findtext(f"{NAMESPACE}Value"))
-                                elif int(gchild.findtext(f"{NAMESPACE}DefaultValue")) is not None:
-                                    hmi.width = int(gchild.findtext(f"{NAMESPACE}DefaultValue"))
+                                hmi.width = _dimension(gchild)
                             # height
                             elif gchild.get("Name") == "Height":
-                                if int(gchild.findtext(f"{NAMESPACE}Value")) is not None:
-                                    hmi.height = int(gchild.findtext(f"{NAMESPACE}Value"))
-                                elif int(gchild.findtext(f"{NAMESPACE}DefaultValue")) is not None:
-                                    hmi.height = int(gchild.findtext(f"{NAMESPACE}DefaultValue"))
+                                hmi.height = _dimension(gchild)
                             # hierarchy level
                             elif gchild.get("Name") == "HierarchyLevel":
                                 if gchild.findtext(f"{NAMESPACE}Value") is not None:
@@ -889,15 +990,9 @@ def getMtps(input_files=None, logger=None) -> list[Pea]:
                             for gchild in hminode:
                                 if gchild.tag == f"{NAMESPACE}Attribute":
                                     if gchild.get("Name") == "Width":
-                                        if int(gchild.findtext(f"{NAMESPACE}Value")) is not None:
-                                            hmi.width = int(gchild.findtext(f"{NAMESPACE}Value"))
-                                        elif int(gchild.findtext(f"{NAMESPACE}DefaultValue")) is not None:
-                                            hmi.width = int(gchild.findtext(f"{NAMESPACE}DefaultValue"))
+                                        hmi.width = _dimension(gchild)
                                     elif gchild.get("Name") == "Height":
-                                        if int(gchild.findtext(f"{NAMESPACE}Value")) is not None:
-                                            hmi.height = int(gchild.findtext(f"{NAMESPACE}Value"))
-                                        elif int(gchild.findtext(f"{NAMESPACE}DefaultValue")) is not None:
-                                            hmi.height = int(gchild.findtext(f"{NAMESPACE}DefaultValue"))
+                                        hmi.height = _dimension(gchild)
                                     elif gchild.get("Name") == "HierarchyLevel":
                                         if gchild.findtext(f"{NAMESPACE}Value") is not None:
                                             hmi.hierarchy = gchild.findtext(f"{NAMESPACE}Value")
@@ -927,15 +1022,9 @@ def getMtps(input_files=None, logger=None) -> list[Pea]:
                             for gchild in hminode:
                                 if gchild.tag == f"{NAMESPACE}Attribute":
                                     if gchild.get("Name") == "Width":
-                                        if int(gchild.findtext(f"{NAMESPACE}Value")) is not None:
-                                            hmi.width = int(gchild.findtext(f"{NAMESPACE}Value"))
-                                        elif int(gchild.findtext(f"{NAMESPACE}DefaultValue")) is not None:
-                                            hmi.width = int(gchild.findtext(f"{NAMESPACE}DefaultValue"))
+                                        hmi.width = _dimension(gchild)
                                     elif gchild.get("Name") == "Height":
-                                        if int(gchild.findtext(f"{NAMESPACE}Value")) is not None:
-                                            hmi.height = int(gchild.findtext(f"{NAMESPACE}Value"))
-                                        elif int(gchild.findtext(f"{NAMESPACE}DefaultValue")) is not None:
-                                            hmi.height = int(gchild.findtext(f"{NAMESPACE}DefaultValue"))
+                                        hmi.height = _dimension(gchild)
                                     elif gchild.get("Name") == "HierarchyLevel":
                                         if gchild.findtext(f"{NAMESPACE}Value") is not None:
                                             hmi.hierarchy = gchild.findtext(f"{NAMESPACE}Value")
@@ -1216,15 +1305,9 @@ def getMtps(input_files=None, logger=None) -> list[Pea]:
                 for gchild in hminode:
                     if gchild.tag == f"{NAMESPACE}Attribute":
                         if gchild.get("Name") == "Width":
-                            if int(gchild.findtext(f"{NAMESPACE}Value")) is not None:
-                                hmi.width = int(gchild.findtext(f"{NAMESPACE}Value"))
-                            elif int(gchild.findtext(f"{NAMESPACE}DefaultValue")) is not None:
-                                hmi.width = int(gchild.findtext(f"{NAMESPACE}DefaultValue"))
+                            hmi.width = _dimension(gchild)
                         elif gchild.get("Name") == "Height":
-                            if int(gchild.findtext(f"{NAMESPACE}Value")) is not None:
-                                hmi.height = int(gchild.findtext(f"{NAMESPACE}Value"))
-                            elif int(gchild.findtext(f"{NAMESPACE}DefaultValue")) is not None:
-                                hmi.height = int(gchild.findtext(f"{NAMESPACE}DefaultValue"))
+                            hmi.height = _dimension(gchild)
                         elif gchild.get("Name") == "HierarchyLevel":
                             if gchild.findtext(f"{NAMESPACE}Value") is not None:
                                 hmi.hierarchy = gchild.findtext(f"{NAMESPACE}Value")
@@ -1515,9 +1598,15 @@ def getMtps(input_files=None, logger=None) -> list[Pea]:
                             hmi.juncts.append(junc)
 
                 mtp.hmis.append(hmi)
-        # get sensors and actuators
+        if not any(i.name and (i.id or i.refid) for i in mtp.insts):
+            raise ValueError(f"No usable MTP communication instances in {file}")
+        _read_services(root, mtp, health_refs, warn)
+        config_ids = {p.id for service in mtp.servs for p in service.config_params}
         for i in mtp.insts:
-            if not (mtp.hasParameter(i.id) or mtp.hasProcedure(i.id) or mtp.hasService(i.id) or i.name == "PeaInforamtionLabel"):
+            if not (i.id in config_ids or mtp.hasParameter(i.id) or mtp.hasProcedure(i.id)
+                    or mtp.hasService(i.id) or i.name == "PeaInforamtionLabel"):
                 mtp.sensacts.append(i)
-        
+        mtps.append(mtp)
+
+    validate_selection(mtps)
     return mtps

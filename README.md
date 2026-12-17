@@ -12,7 +12,7 @@ Recipol connects standardized recipe descriptions with modular plant resources. 
 This POL enables:
 
 * parsing ISA-88-oriented master recipes in BatchML/B2MML,
-* parsing MTP files exported as AML,
+* parsing standalone AutomationML (`.aml`) files and packaged MTPs (`.mtp`),
 * mapping of recipe steps to MTP procedures,
 * parameterization and trigger of MTP services via OPC UA,
 * monitoring service states and process-relevant signal values,
@@ -31,7 +31,7 @@ Recipol includes a desktop GUI based on PyQt6 and qfluentwidgets. The GUI provid
 
 ## Functionalities
 - **Recipe Interface**: The sequential process execution in the modular plant is described by a master recipe, provided in the form of a BatchML file. A corresponding interface is implemented in the POL to load and process these recipes.
-- **MTP Interface**: The MTP files are imported as AML (Automation Markup Language) files, a neutral data format based on XML. The MTP interface translates this information into a data structure interpreted by the remaining POL software modules to extract services, procedures, parameters, sensing/actuation interfaces, and OPC UA connectivity metadata.
+- **MTP Interface** imports the AutomationML document from a standalone file or an MTP package. Recipol extracts services, procedures, parameters, sensing and actuation interfaces, and OPC UA connectivity metadata.
 - **OPC UA Connectivity**: Communication between the POL and the PEAs (Process Equipment Assemblies) is realized via OPC UA. Each PEA hosts an OPC UA server on its respective PLC, which is accessed by the POL to enable process control. To facilitate this connectivity, an OPC UA client is implemented within the POL.
 - **Process Monitoring**: The current states of the services and signal values of the PEAs, as defined in the MTP file, are queried and continuously monitored. Additionally, an interface is provided to allow external applications — such as graphical user interfaces - to retrieve these signals.
 - **Monitoring of Process Sequence Execution**: The execution of the process sequence is visualized as a graphical representation, such as a sequence diagram, on the command line. 
@@ -57,7 +57,7 @@ Recipol/
 │   │   └── BatchML/B2MML schema files
 │   ├── *.xml
 │   │   └── example BatchML/B2MML recipe files
-│   └── *.aml
+│   └── *.aml, *.mtp
 │       └── example MTP files
 │
 ├── src/
@@ -70,6 +70,7 @@ Recipol/
 │   │   ├── control.py
 │   │   ├── mtpparser.py
 │   │   ├── mtp_parser.py
+│   │   ├── mtp_package.py
 │   │   ├── mtp_models.py
 │   │   ├── mtp_units.py
 │   │   ├── orchestration.py
@@ -111,9 +112,9 @@ Use the **Home** page to import or select one or more files.
 Typical combinations:
 
 ```text
-one or more .aml files
+one or more .aml or .mtp files
 one or more .xml files
-one .xml recipe file together with matching .aml MTP files
+one .xml recipe file together with matching .aml or .mtp files
 ```
 
 ##### 2. Inspect Files
@@ -131,10 +132,16 @@ Depending on the selected files, Recipol will:
 ##### 3. Inspect MTPs
 
 Open the **MTP Viewer** page to inspect parsed services, procedures, and parameters.
+Service configuration parameters appear directly under their service as
+read-only `ConfigurationParameter` entries. The POL does not write these
+settings during recipe execution. Missing static limits and units stay blank.
 
 ##### 4. Inspect the Recipe Sequence
 
 Open the **Recipe Monitor** page to inspect the generated SFC.
+Steps without a nonblank description use the procedure logic step ID as
+their label, falling back to the recipe element ID. A state condition must
+refer to the displayed step name or its recipe element ID.
 
 ##### 5. Execute a Recipe
 

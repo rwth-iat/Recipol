@@ -12,6 +12,10 @@ from qfluentwidgets import (
     FluentIcon
 )
 
+def _display(value):
+    return "" if value is None else str(value)
+
+
 class MTPViewer(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent=parent)
@@ -108,6 +112,22 @@ class MTPViewer(QWidget):
 
             s_item.setExpanded(True)
 
+            for param in getattr(s, "config_params", []):
+                item = QTreeWidgetItem(s_item, [
+                    param.element_name or param.name,
+                    param.element_id or param.id,
+                    "ConfigurationParameter",
+                    _display(param.default),
+                    _display(param.min),
+                    _display(param.max),
+                    _display(param.unit),
+                ])
+                item.setIcon(0, FluentIcon.STOP_WATCH.icon())
+                item.setToolTip(1, f"RefID: {param.element_refid}\nData assembly: {param.id}")
+                item.setToolTip(2, f"ConfigurationParameter\n{param.data_assembly_path or ''}")
+                for column in range(2, column_count):
+                    item.setTextAlignment(column, Qt.AlignmentFlag.AlignCenter)
+
             # 2层: Procedure (s.procs)
             for p in getattr(s, 'procs', []):
                 p_item = QTreeWidgetItem(s_item, [p.name, p.id, "Procedure", "", "", "",""])
@@ -126,10 +146,10 @@ class MTPViewer(QWidget):
                         pa.name, 
                         pa.id,
                         parameter_type,
-                        str(getattr(pa, 'default', '')), 
-                        str(pa.paramElem.get('VSclMin', {}).get('Default', '')),
-                        str(pa.paramElem.get('VSclMax', {}).get('Default', '')),
-                        str(getattr(pa, 'unit', ''))
+                        _display(getattr(pa, 'default', None)),
+                        _display(pa.paramElem.get('VSclMin', {}).get('Default')),
+                        _display(pa.paramElem.get('VSclMax', {}).get('Default')),
+                        _display(getattr(pa, 'unit', None))
                     ])
                     pa_item.setIcon(0, FluentIcon.STOP_WATCH.icon())
                     for i in range(2, column_count):

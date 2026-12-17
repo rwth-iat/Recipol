@@ -20,6 +20,10 @@ from qfluentwidgets import (
 
 from .Workers import Worker
 
+MTP_EXTENSIONS = (".aml", ".mtp")
+SUPPORTED_EXTENSIONS = MTP_EXTENSIONS + (".xml",)
+
+
 class HomePage(QWidget):
     # 定义自定义信号：用于向 MainWindow 发送解析出来的 list[Pea]
     data_ready_signal = pyqtSignal(list)
@@ -52,7 +56,7 @@ class HomePage(QWidget):
         # ---------- Title ----------
         layout.addWidget(SubtitleLabel("Recipol File Manager", self))
         layout.addWidget(
-            BodyLabel("Recipes (.xml) and MTP files (.aml) are grouped below.", self)
+            BodyLabel("Recipes (.xml) and MTP files (.aml, .mtp) are grouped below.", self)
         )
 
         # ---------- Import ----------
@@ -141,7 +145,7 @@ class HomePage(QWidget):
 
             if name.lower().endswith(".xml"):
                 recipes.append(full)
-            elif name.lower().endswith(".aml"):
+            elif name.lower().endswith(MTP_EXTENSIONS):
                 mtps.append(full)
 
         if recipes:
@@ -215,7 +219,7 @@ class HomePage(QWidget):
             self,
             "Import Files",
             "",
-            "All Supported Files (*.xml *.aml);;XML Files (*.xml);;AML Files (*.aml);;All Files (*)"
+            "All Supported Files (*.xml *.aml *.mtp);;XML Files (*.xml);;MTP Files (*.aml *.mtp);;All Files (*)"
         )
 
         if not files:
@@ -228,21 +232,26 @@ class HomePage(QWidget):
             dst = os.path.join(self.artifact_dir, os.path.basename(src))
 
             try:
-                shutil.copy2(src, dst)
-                self.log_callback(f"Imported: {dst}")
+                if not src.lower().endswith(SUPPORTED_EXTENSIONS):
+                    raise ValueError("Unsupported file format")
+                if not os.path.isfile(src):
+                    raise ValueError("Source is not a regular file")
+                if os.path.exists(dst) and os.path.samefile(src, dst):
+                    self.log_callback(f"Already in artifacts: {os.path.basename(dst)}")
+                else:
+                    shutil.copy2(src, dst)
+                    self.log_callback(f"Imported: {dst}")
                 success_count += 1
             except Exception as e:
                 self.log_callback(f"Failed to import {src}: {e}")
                 fail_count += 1
 
-        # 刷新表格
         self.scan_artifact_dir()
 
-        # 统一提示
         if success_count > 0:
             InfoBar.success(
                 title="Import Completed",
-                content=f"{success_count} file(s) imported successfully.",
+                content=f"{success_count} file(s) imported or already present.",
                 parent=self.window(),
                 position=InfoBarPosition.TOP_RIGHT
             )
@@ -371,41 +380,37 @@ class HomePage(QWidget):
         self.btn_run.setEnabled(False)
         self.set_progress(0)
 
-        # 【核心改动】：在这里进行过滤，只提取以 .aml 结尾的文件
-        # 这样只有 MTP 文件会被送入后端 getMtps 函数
-        aml_files = [
-            os.path.join(self.artifact_dir, f) 
-            for f in self.selected_files 
-            if f.lower().endswith('.aml')
+        mtp_files = [
+            os.path.join(self.artifact_dir, f)
+            for f in self.selected_files
+            if f.lower().endswith(MTP_EXTENSIONS)
         ]
-        self.last_run_has_aml = len(aml_files) > 0
-        self.last_mtp_files = list(aml_files)
-        
-        # 获取非 aml 文件（如 .xml），用于日志记录
+        # Publish only a validated selection to the execution view.
+        self.last_run_has_aml = False
+        self.last_mtp_files = []
+        self.last_recipe_files = []
+
         recipe_files = [
             os.path.join(self.artifact_dir, f)
             for f in self.selected_files
             if f.lower().endswith('.xml')
         ]
 
-        self.last_recipe_files = list(recipe_files)
         unsupported_files = [
             f for f in self.selected_files
-            if not (f.lower().endswith('.aml') or f.lower().endswith('.xml'))
+            if not f.lower().endswith(SUPPORTED_EXTENSIONS)
         ]
 
         # 如果有非 MTP 文件，在日志里打个招呼
         if unsupported_files:
             self.log_callback(f"Skipping unsupported files: {', '.join(unsupported_files)}")
 
-        # 如果连一个 .aml 都没有选，直接结束
-        if not aml_files and not recipe_files:
-            self.log_callback("No .aml or .xml files selected. Task aborted.")
+        if not mtp_files and not recipe_files:
+            self.log_callback("No .aml, .mtp or .xml files selected. Task aborted.")
             self.btn_run.setEnabled(True)
             return
 
-        # 将过滤后的 aml_files 传给 Worker
-        self.worker = Worker(mtp_files=aml_files, recipe_files=recipe_files)
+        self.worker = Worker(mtp_files=mtp_files, recipe_files=recipe_files)
         self.worker.log_signal.connect(self.log_callback)
         self.worker.progress_signal.connect(self.set_progress)
         self.worker.finished_signal.connect(self.on_finished)       # 一旦 finished_signal 被发射（emit），请立刻自动执行 on_finished 这个函数。
@@ -426,6 +431,12 @@ class HomePage(QWidget):
         sfc_results = getattr(self.worker, 'sfc_results', [])
         failed_recipe_files = getattr(self.worker, 'failed_recipe_files', [])
         total_mtp_files = getattr(self.worker, 'total_mtp_files', 0)
+        if not failed_files and not failed_recipe_files:
+            self.last_mtp_files = list(self.worker.files)
+            self.last_recipe_files = list(self.worker.recipe_files)
+            self.last_run_has_aml = bool(self.last_mtp_files)
+        else:
+            self.log_callback("Execution disabled. Correct the file selection and inspect again.")
         self.data_ready_signal.emit(parsed_mtps)
         self.sfc_ready_signal.emit(sfc_results)
 

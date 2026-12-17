@@ -441,13 +441,22 @@ def parseMasterRecipe(bml:Bml, node):
                     # To Do: do parallel divergences and convergences
                     pass
                 elif gchild.tag == f"{NAMESPACE}Step":
-                    stepElem = bml.getElement(gchild.findtext(f"{NAMESPACE}ID"))
+                    step_id = (gchild.findtext(f"{NAMESPACE}ID") or "").strip()
+                    recipe_element_id = gchild.findtext(f"{NAMESPACE}RecipeElementID")
+                    # A missing logic ID is only recoverable if links use the recipe ID itself.
+                    stepElem = bml.getElement(step_id) if step_id else next(
+                        (e for e in bml.elems if e.id == recipe_element_id), None
+                    )
 
                     # starting from this point the element will be adressed by the recipe element id
-                    # replace the procedure logic id by the recipe element id           # 用recipe element id, 如<b2mml:RecipeElementID>001:3009c91d-62a1-4993-a2b5-3792452ea986</b2mml:RecipeElementID> 来替代procedure Logic id, 如<b2mml:ID>S2</b2mml:ID>
+                    # replace the procedure logic id by the recipe element id           # recipe element id, <b2mml:RecipeElementID>001:3009c91d-62a1-4993-a2b5-3792452ea986</b2mml:RecipeElementID> procedure Logic id, <b2mml:ID>S2</b2mml:ID>
                     if stepElem is not None:
-                        stepElem.changeId(gchild.findtext(f"{NAMESPACE}RecipeElementID"))
-                        stepElem.setName(gchild.findtext(f"{NAMESPACE}Description"))
+                        stepElem.changeId(recipe_element_id)
+                        description = next(
+                            (d.text for d in gchild.findall(f"{NAMESPACE}Description")
+                             if d.text and d.text.strip()), None
+                        )
+                        stepElem.setName(description or step_id or recipe_element_id)
                 elif gchild.tag == f"{NAMESPACE}Transition":
                     transElem = bml.getElement(gchild.findtext(f"{NAMESPACE}ID"))
                     

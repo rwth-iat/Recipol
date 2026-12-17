@@ -30,7 +30,7 @@ def _map_step_to_mtp(mtps, step_elem):
 
 def getProcedure(recipe_files=None, mtp_files=None, logger=None) -> list[dict]:
     """
-    Build SFC view data from selected recipe XML files and MTP AML files.
+    Build SFC view data from selected recipe XML files and AML or MTP files.
 
     Returns a flat list of dictionaries that can be rendered directly in the UI.
     """

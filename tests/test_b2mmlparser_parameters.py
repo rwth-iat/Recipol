@@ -7,12 +7,26 @@ from xml.etree import ElementTree as ET
 
 import pytest
 
-from synthetic_data import catalog_files, uid
+from synthetic_data import catalog_files, uid, write_recipe
 from src.backend import b2mmlparser, control
 
 
 NS = "http://www.mesa.org/xml/B2MML"
 Q = f"{{{NS}}}"
+
+
+def test_missing_step_id_only_falls_back_to_matching_recipe_element_links(tmp_path):
+    recipe_id = "001:" + uid("Glaze")
+    recipe = write_recipe(tmp_path, [(None, "Glaze", f"Step {recipe_id} is Completed")])
+    tree = ET.parse(recipe)
+    step = tree.findall(f".//{Q}Step")[1]
+    step.remove(step.find(Q + "ID"))
+    for node in tree.iter():
+        if node.text == "S2":
+            node.text = recipe_id
+    tree.write(recipe)
+    operation = b2mmlparser.main(recipe)[2]
+    assert operation.getName() == operation.getId() == recipe_id
 
 
 def _child(parent, tag, text=None):
