@@ -11,6 +11,7 @@ from . import mtpparser as mtp
 from . import b2mmlparser as bml
 from . import sequenz as seq
 from . import parameters
+from . import mtp_units
 
 _log_cb = None
 
@@ -205,7 +206,7 @@ class _ParameterControl:
             return
         param = self.param
         parameters.check_bounds(self.value, param.min, param.max)
-        parameters.check_unit(self.unit, param.unit, param.unitval)
+        mtp_units.check_parameter_unit(self.unit, param)
 
         # A linked limit is live even when the AML carries no DefaultValue.
         def live(key):
@@ -216,7 +217,7 @@ class _ParameterControl:
         parameters.check_bounds(self.value, live("VMin"), live("VMax"))
         if param.paramElem["VUnit"]["ID"] is not None:
             code = self.read("VUnit", ua.VariantType.Int16)
-            parameters.check_unit(self.unit, None, code)
+            mtp_units.check_unit(self.unit, None, code, imported_code=param.unitval)
 
     def mode_active(self):
         return (self.read("StateAutAct") == self.automatic

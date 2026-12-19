@@ -191,7 +191,8 @@ def catalog_files(tmp_path, *, extended=False):
     note = Signal("RunNote", channel="Text")
 
     def setting(name):
-        return Signal(name, "ProcedureParameter", "VOut")
+        code = {"Stroke": 1013, "Pitch": 1013, "AirTarget": 1001, "Speed": 1085}.get(name)
+        return Signal(name, "ProcedureParameter", "VOut", limits=(("VUnit", code),) if code else ())
 
     def readings(prefix, count):
         return [Signal(f"{prefix}{i}") for i in range(count)]
@@ -218,8 +219,8 @@ def catalog_files(tmp_path, *, extended=False):
         labels.extend(("Sort", "Pack", "Ship"))
 
     recipe = write_recipe(tmp_path, [(p, p, f"Step {p} is Completed") for p in labels], [
-        (1, "Lumen/Stroke", "41", "mm"), (1, "Lumen/Count", "13", "pieces"),
-        (2, "Lumen/Pitch", "17", "mm"), (2, "Lumen/Cycles", "26", "cycles"),
+        (1, "Lumen/Stroke", "41", "mm"), (1, "Lumen/Count", "13", ""),
+        (2, "Lumen/Pitch", "17", "mm"), (2, "Lumen/Cycles", "26", ""),
         (3, "Opal/AirTarget", "37", "degC"), (3, "Opal/Speed", "73", "rpm"),
     ])
     return recipe, modules

@@ -118,7 +118,8 @@ def test_package_inspection_and_step_labels(home, description, label, capsys):
     page, _, _ = home
     folder = Path(page.artifact_dir)
     aml = write_module(
-        folder, "Mint", [("Roll", 7, True, [Signal("Length", "ProcedureParameter", "VOut")])],
+        folder, "Mint", [("Roll", 7, True, [
+            Signal("Length", "ProcedureParameter", "VOut", limits=(("VUnit", 1058),))])],
         config=[("Gain", "AnaServParam", {"VReq": 0, "VMin": 0, "VMax": "7.5", "VUnit": 1006}),
                 ("Bias", "DIntServParam", {"VMin": None, "VMax": None, "VUnit": None})],
     )

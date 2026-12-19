@@ -163,12 +163,12 @@ def test_packaged_module_with_descriptionless_step_and_service_setting(tmp_path,
         config=[("Offset", "DIntServParam", {"VExt": 8, "ApplyExt": None, "StateAutOp": None})],
     )
     recipe = write_recipe(tmp_path, [(None, "Spin", "Step S2 is Completed")],
-                          [(1, "Arc/Turns", "13", "count"), (1, "Arc/Offset", "77", "count")])
+                          [(1, "Arc/Turns", "13", ""), (1, "Arc/Offset", "77", "count")])
     with pytest.raises(ValueError, match="expected one ProcedureParameter"):
         control.run_from_files([write_package(module)], [recipe])
     assert not plant.writes
     recipe = write_recipe(tmp_path, [(None, "Spin", "Step S2 is Completed")],
-                          [(1, "Arc/Turns", "13", "count")])
+                          [(1, "Arc/Turns", "13", "")])
     control.run_from_files([write_package(module)], [recipe])
     assert plant.cycles == [2]
     assert plant.history == [STARTING, EXECUTE, COMPLETED, RESETTING, IDLE]

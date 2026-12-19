@@ -196,6 +196,26 @@ def test_dynamic_metadata(bench, lower, upper, unit, error):
         assert bench.commands == [("CommandExt", 4)]
 
 
+def test_unreadable_live_only_unit_blocks_start(bench):
+    bench.parameter.paramElem["VUnit"].update(ID="duration.VUnit", Access=2)
+    assignment, = bench.step_data["params"]
+    bench.step_data["params"] = [replace(assignment, unit="Sekunde")]
+    with pytest.raises(ValueError, match="VUnit unavailable"):
+        control._start_step(bench.step_data)
+    assert not writes(bench) and not bench.commands
+
+
+def test_same_label_changed_live_unit_blocks_start(bench):
+    bench.parameter.unitval = 1007
+    bench.parameter.paramElem["VUnit"]["ID"] = "duration.VUnit"
+    set_flags(bench, VUnit=1054)
+    assignment, = bench.step_data["params"]
+    bench.step_data["params"] = [replace(assignment, unit="Sekunde")]
+    with pytest.raises(ValueError, match="1007.*1054"):
+        control._start_step(bench.step_data)
+    assert not writes(bench) and not bench.commands
+
+
 def test_recheck_limits_after_enable_wait(bench):
     bench.parameter.paramElem["VMax"]["ID"] = "duration.VMax"
     set_flags(bench, VMax=15, ApplyEn=False)

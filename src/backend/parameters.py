@@ -9,7 +9,7 @@ import struct
 from asyncua import ua
 
 from .mtp_models import Instance
-from .mtp_units import getUnit
+from .mtp_units import check_parameter_unit, check_unit as check_unit
 
 
 # Type comes from the assembly behind RefID, never from a channel's generic default.
@@ -20,10 +20,6 @@ TYPES = {
 }
 _INTEGER_BITS = {"integer": None, "short": 16, "int": 32, "long": 64}
 _DECIMAL = r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
-_UNITS = {
-    "sekunde": "second", "liter pro stunde": "liter per hour",
-    "grad celsius": "degree celsius", "prozent": "percent",
-}
 
 
 def assembly_of(parameter):
@@ -106,18 +102,6 @@ def check_bounds(value, minimum, maximum):
             raise ValueError(f"{value} violates {key}={bound}")
 
 
-def check_unit(unit, name, code):
-    if code is not None:
-        name = getUnit(code)
-        if name is None and code != 0:
-            raise ValueError(f"unknown VUnit={code}")
-    if name is None and code is None:
-        return  # No declared unit. A linked VUnit is checked online.
-    key = unit.strip().casefold()
-    if _UNITS.get(key, key) != (name or "").casefold():
-        raise ValueError(f"unit {unit!r} incompatible with VUnit={code} ({name!r})")
-
-
 @dataclass(frozen=True)
 class ParameterAssignment:
     recipe_parameter_id: str
@@ -166,7 +150,7 @@ def assign(procedure, element):
                     raise ValueError("boolean requires an empty unit")
             else:
                 check_bounds(value, parameter.min, parameter.max)
-                check_unit(recipe.unit, parameter.unit, parameter.unitval)
+                check_parameter_unit(recipe.unit, parameter)
         except ValueError as exc:
             raise ValueError(f"{context}: {exc}") from exc
         assignments.append(ParameterAssignment(recipe.id, step, parameter, recipe.value,

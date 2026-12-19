@@ -623,3 +623,128 @@ UNIT_MAP: dict[int, str] = {
 def getUnit(unitNr: int) -> str | None:
     """Returns the unit corresponding to the identifier."""
     return UNIT_MAP.get(unitNr)
+
+
+# Exact spellings only. VDI 2658-3 table 10 and SI symbols (NIST SP 811).
+# rpm and degC are additional application spellings. No prefix inference.
+_SYMBOLS = {
+    1000: ("K",), 1001: ("°C", "degC"), 1002: ("°F",), 1005: ("°",),
+    1010: ("m",), 1011: ("km",), 1012: ("cm",), 1013: ("mm",),
+    1014: ("µm", "μm"), 1015: ("nm",), 1016: ("pm",), 1023: ("m²",),
+    1024: ("km²",), 1025: ("cm²",), 1027: ("mm²",), 1029: ("ha",),
+    1038: ("L", "l", "ℓ"), 1039: ("cL",), 1040: ("mL",),
+    1054: ("s",), 1056: ("ms",), 1057: ("µs", "μs"), 1058: ("min",),
+    1059: ("h",), 1060: ("d",), 1061: ("m/s",), 1062: ("mm/s",),
+    1077: ("Hz",), 1081: ("kHz",), 1085: ("rpm",), 1088: ("kg",),
+    1089: ("g",), 1120: ("N",), 1130: ("Pa",), 1132: ("MPa",),
+    1133: ("kPa",), 1134: ("mPa",), 1136: ("hPa",), 1137: ("bar",),
+    1138: ("mbar",), 1167: ("J",), 1173: ("kJ",), 1186: ("W",),
+    1189: ("MW",), 1190: ("kW",), 1191: ("mW",), 1209: ("A",),
+    1215: ("C",), 1240: ("V",), 1245: ("F",), 1262: ("T",),
+    1266: ("Wb",), 1270: ("H",), 1281: ("Ω",), 1287: ("S",),
+    1309: ("lm",), 1314: ("lx",), 1316: ("cd",), 1318: ("g/s",),
+    1320: ("g/h",), 1322: ("kg/s",), 1324: ("kg/h",), 1342: ("%",),
+    1347: ("m³/s",), 1349: ("m³/h",), 1351: ("L/s", "l/s"),
+    1352: ("L/min", "l/min"), 1353: ("L/h", "l/h"), 1384: ("mol",),
+    1402: ("Bq",), 1408: ("Gy",), 1411: ("Sv",),
+}
+
+# Target canonical names, so an alias cannot silently bypass a duplicate.
+_ALIASES = {
+    "Second": ("Sekunde", "Sekunden", "seconds"),
+    "Minute": ("Minuten", "minutes"),
+    "Hour": ("Stunde", "Stunden", "hours"),
+    "Day": ("Tag", "Tage", "days"),
+    "Kilogram": ("Kilogramm", "kilograms"),
+    "Gram": ("Gramm", "grams"),
+    "Liter": ("litre", "litres", "liters"),
+    "Liter per hour": ("Liter pro Stunde", "litre per hour"),
+    "Liter per minute": ("Liter pro Minute", "litre per minute"),
+    "Liter per second": ("Liter pro Sekunde", "litre per second"),
+    "Degree Celsius": ("Grad Celsius", "degrees Celsius"),
+    "Degree Fahrenheit": ("Grad Fahrenheit",),
+    "Percent": ("Prozent",),
+    "Revolutions per minute": ("Umdrehungen pro Minute", "Umdrehung pro Minute"),
+    "Meter": ("metre", "meters", "metres"),
+    "Millimeter": ("millimetre",),
+    "Centimeter": ("Zentimeter", "centimetre"),
+    "Cubic meter per hour": ("Kubikmeter pro Stunde",),
+    "Kilogram per hour": ("Kilogramm pro Stunde",),
+}
+
+
+def _indexes(units, aliases, symbols):
+    names, exact = {}, {}
+    for code, name in units.items():
+        key = name.strip().casefold()
+        if key not in ("", "-") and code not in (1998, 1999):
+            names.setdefault(key, set()).add(code)
+    canonical = {key: codes.copy() for key, codes in names.items()}
+    for target, alternatives in aliases.items():
+        for name in alternatives:
+            names.setdefault(name.strip().casefold(), set()).update(canonical[target.casefold()])
+    for code, alternatives in symbols.items():
+        for symbol in alternatives:
+            exact.setdefault(symbol, set()).add(code)
+    return names, exact
+
+
+_NAMES, _EXACT = _indexes(UNIT_MAP, _ALIASES, _SYMBOLS)
+
+
+def _candidates(text: str, *, contextual=False):
+    token = text.strip()
+    codes = _NAMES.get(token.casefold(), set()) | _EXACT.get(token, set())
+    if not codes:
+        raise ValueError(f"unknown unit {text!r}")
+    # Only these three catalog names and their written aliases can use context.
+    if len(codes) == 1:
+        return codes
+    if contextual and token not in _EXACT and codes in ({1007, 1054}, {1006, 1058}, {1038, 1574}):
+        return codes
+    raise ValueError(f"ambiguous unit {text!r}, VUnit candidates {sorted(codes)}")
+
+
+def resolve_unit(text: str) -> int:
+    """Resolve a standalone spelling only if all matching sources agree."""
+    code, = _candidates(text)
+    return code
+
+
+def check_parameter_unit(unit, parameter):
+    channel = parameter.paramElem["VUnit"]
+    node, access = channel["ID"], channel.get("Access")
+    readable = access is None or (type(access) is int and access >= 0 and access & 1)
+    linked = isinstance(node, str) and node.strip() and readable
+    check_unit(unit, parameter.unit, parameter.unitval, live_pending=linked)
+
+
+def check_unit(unit, name, code, *, imported_code=None, live_pending=False):
+    """Validate the recipe text and keep the imported and live IDs distinct."""
+    if code is not None:
+        name = getUnit(code)
+    if imported_code is not None and imported_code != code:
+        raise ValueError(f"unit {unit!r}: imported VUnit={imported_code} "
+                         f"({getUnit(imported_code)!r}) differs from live VUnit={code} ({name!r})")
+    if code == 0:
+        if unit.strip():
+            raise ValueError(f"unit {unit!r} incompatible with VUnit=0 (empty unit required)")
+        return
+    if code is None and name is None:
+        if unit.strip():
+            if not live_pending:
+                raise ValueError(f"unit {unit!r}: VUnit unavailable")
+            _candidates(unit, contextual=True)
+        return
+    if code is None:
+        code = resolve_unit(name)
+    if not name or name == "-" or code in (1998, 1999):
+        raise ValueError(f"unit {unit!r}: unknown or unsupported VUnit={code} ({name!r})")
+    expected = f"VUnit={code} ({name!r})"
+    try:
+        candidates = _candidates(unit, contextual=True)
+    except ValueError as exc:
+        raise ValueError(f"{exc}, expected {expected}") from exc
+    if code not in candidates:
+        raise ValueError(f"unit {unit!r} (VUnit candidates {sorted(candidates)}) "
+                         f"incompatible with {expected}")
