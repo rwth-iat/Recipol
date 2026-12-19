@@ -378,9 +378,14 @@ class OpcUaRecordingManager:
             )
 
             for configured in list(step.get("params") or []):
-                if not isinstance(configured, (list, tuple)) or len(configured) < 2:
+                if hasattr(configured, "raw"):
+                    parameter, value = configured.parameter, configured.raw
+                    unit = configured.unit
+                elif isinstance(configured, (list, tuple)) and len(configured) >= 2:
+                    parameter, value = configured[:2]
+                    unit = _configured_parameter_unit(step, parameter)
+                else:
                     continue
-                parameter, value = configured[0], configured[1]
                 parameter_id = str(
                     getattr(parameter, "id", "") or "unknown-parameter"
                 )
@@ -397,7 +402,7 @@ class OpcUaRecordingManager:
                         parameter_id=parameter_id,
                         parameter_name=parameter_name,
                         configured_value=value,
-                        unit=_configured_parameter_unit(step, parameter),
+                        unit=unit,
                     )
                 )
         return records

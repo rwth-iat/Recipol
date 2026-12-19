@@ -4,10 +4,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from synthetic_data import Signal, write_module, write_package, write_recipe
+from synthetic_data import PARAM_FLAGS, Signal, write_module, write_package, write_recipe
 from src.backend import control
 from src.backend import opcua_sessions as opc
-from src.backend.b2mmlparser import Element
+from src.backend.b2mmlparser import Element, Parameter
+from src.backend.mtp_models import Instance
 
 
 URL = "opc.tcp://127.0.0.1:4841"
@@ -35,6 +36,8 @@ class Plant:
         self.request_delay = 0.0
         self.current = None
         self.values = dict.fromkeys(CHANNELS, 0)
+        self.add_parameter("duration")
+        self.add_parameter("Bench.Turns")
         self.values.update(StateAutAct=True, SrcExtAct=True, StateOpAct=False,
                            ProcedureReq=2, ProcedureCur=2, StateCur=IDLE, CommandEn=4)
         self.service = SimpleNamespace(name="Mixer", paramElem={k: {"ID": k} for k in CHANNELS})
@@ -67,16 +70,25 @@ class Plant:
                 if changes["StateCur"] == EXECUTE:
                     self.cycles.append(self.values["ProcedureCur"])
 
-    def read(self, opcurl, nsIndex, nodeAddress, context=None):
+    def add_parameter(self, prefix, initial=0):
+        state = dict.fromkeys(PARAM_FLAGS, False)
+        state.update(StateAutAct=True, SrcExtAct=True, ApplyEn=True, VOut=initial, VReq=initial)
+        self.values.update({prefix + "." + k: v for k, v in state.items()})
+
+    def read(self, opcurl, nsIndex, nodeAddress, context=None, *, expected_type=None):
         assert (opcurl, nsIndex) == (URL, 2)
         self.process()
         return self.values[nodeAddress]
 
-    def write(self, opcurl, nsIndex, nodeAddress, value):
+    def write(self, opcurl, nsIndex, nodeAddress, value, *, expected_type=None):
         assert (opcurl, nsIndex) == (URL, 2)
         self.process()
         self.writes.append((nodeAddress, value, self.now, self.values["StateCur"]))
         self.values[nodeAddress] = value
+        if nodeAddress.endswith((".ApplyExt", ".ApplyOp")):
+            prefix, key = nodeAddress.rsplit(".", 1)
+            target = self.values[prefix + (".VExt" if key == "ApplyExt" else ".VOp")]
+            self.apply(prefix, key, target)
         if nodeAddress in ("ProcedureExt", "ProcedureOp"):
             self.schedule(self.request_delay, ProcedureReq=value)
         if nodeAddress not in ("CommandExt", "CommandOp"):
@@ -100,6 +112,10 @@ class Plant:
         else:
             self.schedule(0.2, StateCur=self.effects[value], CommandEn=2)
 
+    def apply(self, prefix, key, target):
+        self.schedule(0, **{prefix + "." + key: False, prefix + ".VOut": target,
+                            prefix + ".VReq": target})
+
     @property
     def commands(self):
         return [(node, value) for node, value, *_ in self.writes if node.startswith("Command")]
@@ -108,9 +124,15 @@ class Plant:
         elem = Element("Step", name)
         elem.setName(name)
         inst = SimpleNamespace(id="procedure", procId=procedure, serviceId="mix", compl=True)
-        param = SimpleNamespace(paramElem={k: {"ID": "duration." + k}
-                                           for k in ("StateAutOp", "VExt", "ApplyExt")})
-        return {"bml": elem, "mtp": self.module, "inst": inst, "params": [(param, duration)]}
+        param = Instance("Duration", "duration")
+        param.parameter_type = "ProcedureParameter"
+        param.data_assembly_path = "DIntServParam"
+        for key in [*PARAM_FLAGS, "VExt", "VOp", "VReq", "VOut"]:
+            param.paramElem[key]["ID"] = "duration." + key
+        inst.params = [param]
+        elem.addParameter(Parameter(param.id, str(duration), "integer", ""))
+        return {"bml": elem, "mtp": self.module, "inst": inst,
+                "params": control._map_params(inst, elem)}
 
     def transition(self, name="Mix"):
         elem = Element("Transition", "condition")
@@ -142,11 +164,18 @@ def test_packaged_module_with_descriptionless_step_and_service_setting(tmp_path,
     )
     recipe = write_recipe(tmp_path, [(None, "Spin", "Step S2 is Completed")],
                           [(1, "Arc/Turns", "13", "count"), (1, "Arc/Offset", "77", "count")])
+    with pytest.raises(ValueError, match="expected one ProcedureParameter"):
+        control.run_from_files([write_package(module)], [recipe])
+    assert not plant.writes
+    recipe = write_recipe(tmp_path, [(None, "Spin", "Step S2 is Completed")],
+                          [(1, "Arc/Turns", "13", "count")])
     control.run_from_files([write_package(module)], [recipe])
     assert plant.cycles == [2]
     assert plant.history == [STARTING, EXECUTE, COMPLETED, RESETTING, IDLE]
     assert plant.commands == [("CommandExt", 4), ("CommandExt", 2)]
     assert plant.values["Bench.Turns.VExt"] == 13
+    assert plant.values["Bench.Turns.VOut"] == 13
+    assert plant.values["Bench.Turns.ApplyExt"] is False
     assert not any(node.startswith("Config.") for node, *_ in plant.writes)
 
 

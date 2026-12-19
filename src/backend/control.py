@@ -10,6 +10,7 @@ from typing import Any
 from . import mtpparser as mtp
 from . import b2mmlparser as bml
 from . import sequenz as seq
+from . import parameters
 
 _log_cb = None
 
@@ -39,22 +40,6 @@ def _wait_until(check_fn, timeout_s, description, *, interval=None):
         delay = interval if remaining is None else min(interval, remaining)
         time.sleep(delay)
     raise TimeoutError(f"[EXEC] Timeout waiting for {description} ({timeout_s} s).")
-
-
-def getUaType(dtype:str) -> ua.VariantType:
-    match(dtype):
-        case "DWORD":
-            return ua.VariantType.UInt32
-        case "STRING":
-            return ua.VariantType.String
-        case "BOOL":
-            return ua.VariantType.Boolean
-        case "BYTE":
-            return ua.VariantType.Byte
-        case "REAL":
-            return ua.VariantType.Int32
-        case "INT":
-            return ua.VariantType.Int16
 
 
 class _State(IntEnum):
@@ -112,23 +97,6 @@ async def readNodeValue(opcurl: str, nsIndex: str, nodeAddress: str, context: st
     return await opc.async_call(opc.Sessions.read, opcurl, nsIndex, nodeAddress, context, sessions=sessions)
 
 
-def changeParameterValue(opcurl:str, mode:str, nsIndex:str, service:mtp.Service, param:mtp.Instance, value:Any) -> None:
-    if mode == "op":
-        # set source to operator mode
-        opc.write(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=param.paramElem['StateOpOp']['ID'], value=1)
-        # set value in operator mode
-        opc.write(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=param.paramElem['VOp']['ID'], value=value)
-        # apply parameter changes
-        opc.write(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=param.paramElem['ApplyOp']['ID'], value=1)
-    elif mode == "aut":
-        # set source to automatic mode
-        opc.write(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=param.paramElem['StateAutOp']['ID'], value=1)
-        # set value in automatic mode
-        opc.write(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=param.paramElem['VExt']['ID'], value=value)
-        # apply parameter changes
-        opc.write(opcurl=opcurl, nsIndex=nsIndex, nodeAddress=param.paramElem['ApplyExt']['ID'], value=1)
-
-
 _LEVEL_1 = {_State.Execute, _State.Pausing, _State.Paused, _State.Resuming}
 _LEVEL_2 = _LEVEL_1 | {_State.Starting, _State.Completing, _State.Unholding}
 _LEVEL_3 = _LEVEL_2 | {_State.Holding, _State.Held}
@@ -177,6 +145,179 @@ def _handshake_wait(check, timeout, description):
     if timeout is None or not math.isfinite(timeout) or timeout < 0:
         raise ValueError("Service handshake requires a finite, non-negative timeout")
     return _wait_until(check, timeout, description, interval=opc.COMMAND_POLL_INTERVAL)
+
+
+class _ParameterControl:
+    """One explicit, individually acknowledged Apply."""
+
+    def __init__(self, url, mode, idx, param, value, unit):
+        if mode not in ("aut", "op"):
+            raise ValueError(f"Unsupported parameter mode {mode!r}")
+        self.url, self.idx, self.param = url, idx, param
+        self.automatic = mode == "aut"
+        self.channel = "VExt" if self.automatic else "VOp"
+        self.apply = "ApplyExt" if self.automatic else "ApplyOp"
+        self.variant = parameters.TYPES[parameters.assembly_of(param)][1]
+        if self.variant == ua.VariantType.Float and type(value) is float:
+            value = parameters.binary32(value)
+        self.value = parameters.check_scalar(value, self.variant)
+        self.unit = unit
+        self.label = f"{param.name} ({param.id})"
+        self.sync = None
+        self.feedback = None
+
+    def read(self, key, variant=ua.VariantType.Boolean):
+        value = opc.read(self.url, self.idx, _address(self.param, key), context=key,
+                         expected_type=variant)
+        try:
+            return parameters.check_scalar(value, variant)
+        except ValueError as exc:
+            raise ValueError(f"{self.label} {key}: {exc}") from exc
+
+    def write(self, key, value, variant=ua.VariantType.Boolean):
+        address = _address(self.param, key, access=2)
+        for other, descriptor in self.param.paramElem.items():
+            if other != key and descriptor.get("ID") == address:
+                raise ValueError(f"{self.label}: {key} aliases {other}")
+        opc.write(self.url, self.idx, address, value, expected_type=variant)
+        _trace(f"{self.label} wrote {key}={value!r} ({variant.name})")
+
+    def select_wire_type(self):
+        # A signed Int16 interface is lossless only for a proven, restricted
+        # DINT domain. Require matching live limits and feedback on that wire.
+        p = self.param
+        if (self.variant == ua.VariantType.Int32 and p.min is not None and p.max is not None
+                and -32768 <= p.min <= self.value <= p.max <= 32767
+                and p.paramElem["VMin"]["ID"] and p.paramElem["VMax"]["ID"]):
+            actual = opc.variant_type(self.url, self.idx, _address(p, self.channel, access=2))
+            if actual == ua.VariantType.Int16:
+                # Reject a mixed interface before staging or applying any value.
+                for key in ("VMin", "VMax", "VReq", "VOut"):
+                    linked = opc.variant_type(self.url, self.idx, _address(p, key))
+                    if linked != actual:
+                        raise ValueError(f"{self.label}: {self.channel} is Int16, "
+                                         f"but {key} is {linked.name}")
+                self.variant = actual
+                _trace(f"{self.label} bounded DINT [{p.min}, {p.max}] via signed Int16")
+
+    def limits(self):
+        if self.variant == ua.VariantType.Boolean:
+            return
+        param = self.param
+        parameters.check_bounds(self.value, param.min, param.max)
+        parameters.check_unit(self.unit, param.unit, param.unitval)
+
+        # A linked limit is live even when the AML carries no DefaultValue.
+        def live(key):
+            if param.paramElem[key]["ID"] is not None:
+                return self.read(key, self.variant)
+            return None
+
+        parameters.check_bounds(self.value, live("VMin"), live("VMax"))
+        if param.paramElem["VUnit"]["ID"] is not None:
+            code = self.read("VUnit", ua.VariantType.Int16)
+            parameters.check_unit(self.unit, None, code)
+
+    def mode_active(self):
+        return (self.read("StateAutAct") == self.automatic
+                and self.read("StateOpAct") != self.automatic
+                and not self.read("StateOffAct"))
+
+    def external(self):
+        return self.read("SrcExtAct") and not self.read("SrcIntAct")
+
+    def require_mode(self):
+        if (self.read("Sync") != self.sync or not self.mode_active()
+                or (self.automatic and not self.external())):
+            raise RuntimeError(f"{self.label}: parameter Sync/mode/source changed")
+
+    def request(self, key, selector):
+        # *Aut belongs to PEA logic. POL can only pulse *Op on channel 0.
+        if self.read(selector):
+            return
+        _address(self.param, key, access=3)
+        if self.read(key) or self.read("Sync") != self.sync or self.read(selector):
+            raise RuntimeError(f"{self.label}: {key} busy or control channel changed")
+        self.write(key, True)
+        _handshake_wait(lambda: not self.read(key), opc.COMMAND_ACK_TIMEOUT,
+                        f"{self.label} {key} acknowledgement")
+
+    def prepare(self):
+        self.sync = self.read("Sync")
+        if not self.sync and not self.mode_active():
+            self.request("StateAutOp" if self.automatic else "StateOpOp", "StateChannel")
+        _handshake_wait(self.mode_active, opc.MODE_TIMEOUT, f"{self.label} parameter mode")
+        # Sync follows ServiceOperationMode. Source remains a separate feedback.
+        if self.automatic and not self.external():
+            self.request("SrcExtOp", "SrcChannel")
+            _handshake_wait(self.external, opc.MODE_TIMEOUT, f"{self.label} SrcExtAct")
+        self.require_mode()
+        mode = "Automatic External" if self.automatic else "Operator"
+        _trace(f"{self.label} Sync={self.sync}, {mode} confirmed")
+
+    def matches(self):
+        self.feedback = (self.read("VReq", self.variant), self.read("VOut", self.variant))
+        return self.feedback == (self.value, self.value)
+
+    def transfer(self):
+        _address(self.param, self.apply, access=3)
+        _address(self.param, self.channel, access=2)
+        for key in ("ApplyEn", "VReq", "VOut"):
+            _address(self.param, key)
+        if self.param.invalid_limits:
+            raise ValueError(f"{self.label} invalid AML metadata {self.param.invalid_limits}")
+        if (self.variant != ua.VariantType.Boolean and self.param.unit is None
+                and self.param.unitval is None and not self.param.paramElem["VUnit"]["ID"]):
+            _trace(f"{self.label} VUnit unavailable, unit {self.unit!r} unverified")
+        self.select_wire_type()
+        self.limits()
+        self.prepare()
+        _handshake_wait(lambda: not self.read(self.apply), opc.COMMAND_ACK_TIMEOUT,
+                        f"{self.label} free {self.apply}")
+        self.require_mode()
+        self.write(self.channel, self.value, self.variant)
+        # A successful UA Write can precede publication by one or more PEA cycles.
+        access = self.param.paramElem[self.channel].get("Access")
+        readable = access is not None and access & 1
+        if readable:
+            _handshake_wait(lambda: self.read(self.channel, self.variant) == self.value,
+                            opc.COMMAND_ACK_TIMEOUT, f"{self.label} {self.channel} readback")
+        _handshake_wait(lambda: self.read("ApplyEn"), opc.COMMAND_ENABLE_TIMEOUT,
+                        f"{self.label} ApplyEn")
+        _trace(f"{self.label} ApplyEn confirmed")
+        self.limits()
+        # If readable, reject a staged value changed while waiting for enable.
+        if readable and self.read(self.channel, self.variant) != self.value:
+            raise RuntimeError(f"{self.label}: {self.channel} changed before {self.apply}")
+        self.require_mode()
+        if self.read(self.apply) or not self.read("ApplyEn"):
+            raise RuntimeError(f"{self.label}: {self.apply} busy or ApplyEn withdrawn")
+        self.write(self.apply, True)
+        _handshake_wait(lambda: not self.read(self.apply), opc.COMMAND_ACK_TIMEOUT,
+                        f"{self.label} {self.apply} acknowledgement")
+        _trace(f"{self.label} {self.apply} acknowledged by PEA")
+        try:
+            _handshake_wait(self.matches, opc.STATE_TIMEOUT, f"{self.label} VReq and VOut")
+        except TimeoutError as exc:
+            raise TimeoutError(f"{exc} Expected {self.value!r}, last (VReq, VOut)={self.feedback}") from exc
+        self.require_mode()
+        _trace(f"{self.label} confirmed VReq={self.feedback[0]!r}, VOut={self.feedback[1]!r}")
+
+    def confirm_before_start(self):
+        self.require_mode()
+        if self.read(self.apply) or not self.matches():
+            raise RuntimeError(f"{self.label}: before Start, {self.apply} pending or "
+                               f"(VReq, VOut)={self.feedback}, expected {self.value!r}")
+
+
+def changeParameterValue(opcurl, mode, nsIndex, service, param, value, *, unit=None):
+    """Apply a typed scalar. The PEA owns all acknowledgement edges."""
+    with opc.communication_scope():
+        if unit is None:
+            unit = param.unit or ""
+        transfer = _ParameterControl(opcurl, mode, nsIndex, param, value, unit)
+        transfer.transfer()
+        return transfer
 
 
 class _ServiceControl:
@@ -277,7 +418,7 @@ class _ServiceControl:
             self.last_enable = mask
         return bool(mask & code)
 
-    def command(self, code, procedure=None):
+    def command(self, code, procedure=None, *, parameters_to_check=()):
         if type(code) is not int or code not in _COMMANDS:
             raise ValueError(f"Invalid service command {code!r}")
         name, sources, targets = _COMMANDS[code]
@@ -292,6 +433,9 @@ class _ServiceControl:
                             f"{label} Idle after pending Reset")
             return
         _handshake_wait(lambda: self.enabled(code), opc.COMMAND_ENABLE_TIMEOUT, f"{label} CommandEn")
+
+        for transfer in parameters_to_check:
+            transfer.confirm_before_start()
 
         # Revalidate after potentially long interlocks. OPC UA does not make
         # these reads and the following write atomic. One writer must own the service.
@@ -531,9 +675,23 @@ def _start_step(step):
         setOperationMode(url, "aut", idx, service)
         svc.prepare_idle()
         setProcedure(url, "aut", idx, service, procedure.procId)
-        for param, value in step["params"]:
-            changeParameterValue(url, "aut", idx, service, param, int(value))
-        startService(url, "aut", idx, service, procedure=procedure.procId)
+        confirmed = []
+        for assignment in step["params"]:
+            param = assignment.parameter
+            label = (f"Recipe {getattr(step['bml'], 'recipe_id', None)!r} "
+                     f"Step {assignment.step_id} PEA={module.name} procedure={procedure.id} "
+                     f"parameter={param.name} ({param.id}) ref={assignment.recipe_parameter_id} "
+                     f"ValueString={assignment.raw!r} "
+                     f"{assignment.dtype} -> {assignment.assembly}/{assignment.mtp_type} "
+                     f"value={assignment.value!r} unit={assignment.unit!r}")
+            _trace(label)
+            try:
+                confirmed.append(changeParameterValue(url, "aut", idx, service, param,
+                                                      assignment.value, unit=assignment.unit))
+            except Exception as exc:
+                _trace(f"{label} failed: {exc}. Previously confirmed: {[p.label for p in confirmed]}")
+                raise
+        svc.command(4, procedure.procId, parameters_to_check=confirmed)
 
 
 _COMPARISONS = {">=": operator.ge, ">": operator.gt, "==": operator.eq,
@@ -726,20 +884,32 @@ def _find_mtp_for_condition(mtps, cond: str | None, fallback):
 
 
 def _map_params(mtp_proc, bml_elem):
-    if mtp_proc is None or bml_elem is None:
-        return []
-    params = []
-    # Prefer recipe element parameters (from MasterRecipe) to ensure values are applied.
-    bml_params = bml_elem.getParameter() if hasattr(bml_elem, "getParameter") else []
-    for p in bml_params:
-        if not p.id:
-            continue
-        pid = p.id.rsplit(":", 1)[-1] if ":" in p.id else p.id
-        inst = mtp_proc.getParameter(pid)
-        if inst is None:
-            continue
-        params.append((inst, p.value))
-    return params
+    return parameters.assign(mtp_proc, bml_elem)
+
+
+def _check_parameter_channels(module, assignments):
+    """Reject ambiguous targets before any step runs, including aliases to other assemblies."""
+    for assignment in assignments:
+        p = assignment.parameter
+        for key in ("Sync", "StateAutAct", "StateOpAct", "StateOffAct", "SrcExtAct",
+                    "SrcIntAct", "ApplyEn", "VReq", "VOut"):
+            _address(p, key)
+        _address(p, "ApplyExt", access=3)
+        _address(p, "VExt", access=2)
+        for key in ("VMin", "VMax", "VUnit"):
+            if p.paramElem[key]["ID"] is not None:
+                _address(p, key)
+        if any(config.id == p.id for service in module.servs for config in service.config_params):
+            raise ValueError(f"{p.name} ({p.id}) also linked as ConfigurationParameter")
+        # A VReq alias must never stand in for independent VOut feedback.
+        used = {p.paramElem[key]["ID"]: key for key in
+                ("StateAutOp", "SrcExtOp", "VExt", "ApplyExt", "VReq", "VOut")
+                if p.paramElem[key]["ID"]}
+        for other in module.insts:
+            for key, channel in other.paramElem.items():
+                target = used.get(channel["ID"])
+                if target and (other.id != p.id or key != target):
+                    raise ValueError(f"{p.name}.{target} aliases {other.name}.{key}")
 
 
 def build_execution_procedure(recipe_files=None, mtp_files=None):
@@ -776,7 +946,12 @@ def _convert_element(elem, mtps, fallback_mtp, last_step_mtp):
         proc_id = _normalize_proc_id(bml_proc.id) if bml_proc else _normalize_proc_id(elem.getId())
         mtp_mod = _find_mtp_for_proc(mtps, proc_id)
         mtp_proc = mtp_mod.getProcedure(proc_id) if mtp_mod else None
-        params = _map_params(mtp_proc, elem)
+        try:
+            params = _map_params(mtp_proc, elem)
+            _check_parameter_channels(mtp_mod, params)
+        except ValueError as exc:
+            raise ValueError(f"MasterRecipe {getattr(elem, 'recipe_id', None)!r}, "
+                             f"procedure {proc_id!r}: {exc}") from exc
         return {
             "bml": elem,
             "mtp": mtp_mod,

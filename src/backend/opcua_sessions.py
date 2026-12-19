@@ -80,23 +80,43 @@ class Sessions:
                 ) from exc
         return self.namespaces[key]
 
-    async def read(self, opcurl, nsIndex, nodeAddress, context=None):
+    async def read(self, opcurl, nsIndex, nodeAddress, context=None, *, expected_type=None):
         node_id = f"ns={nsIndex};s={nodeAddress}"
         try:
             client = await self.client(opcurl)
-            return await asyncio.wait_for(client.get_node(node_id).read_value(), REQUEST_TIMEOUT)
+            node = client.get_node(node_id)
+            if expected_type is None:
+                return await asyncio.wait_for(node.read_value(), REQUEST_TIMEOUT)
+            data = await asyncio.wait_for(node.read_data_value(), REQUEST_TIMEOUT)
+            if data.StatusCode is None or not data.StatusCode.is_good() or data.Value is None:
+                raise ValueError(f"invalid data quality {data.StatusCode}")
+            variant = data.Value
+            if variant.is_array or variant.VariantType != expected_type:
+                raise ValueError(f"expected scalar {expected_type.name}, got {variant.VariantType.name}")
+            return variant.Value
         except Exception as exc:
             detail = f" ({context})" if context else ""
             raise ConnectionError(
                 f"OPC UA read '{node_id}' on '{opcurl}'{detail}: {type(exc).__name__}: {exc}"
             ) from exc
 
-    async def write(self, opcurl, nsIndex, nodeAddress, value):
+    async def variant_type(self, opcurl, nsIndex, nodeAddress):
+        node_id = f"ns={nsIndex};s={nodeAddress}"
+        try:
+            client = await self.client(opcurl)
+            node = client.get_node(node_id)
+            return await asyncio.wait_for(node.read_data_type_as_variant_type(), REQUEST_TIMEOUT)
+        except Exception as exc:
+            raise ConnectionError(f"OPC UA type query '{node_id}' on '{opcurl}': {exc}") from exc
+
+    async def write(self, opcurl, nsIndex, nodeAddress, value, *, expected_type=None):
         node_id = f"ns={nsIndex};s={nodeAddress}"
         try:
             client = await self.client(opcurl)
             node = client.get_node(node_id)
             dtype = await asyncio.wait_for(node.read_data_type_as_variant_type(), REQUEST_TIMEOUT)
+            if expected_type is not None and dtype != expected_type:
+                raise ValueError(f"expected {expected_type.name}, got {dtype.name}")
             data = ua.DataValue(ua.Variant(value, dtype))
             await asyncio.wait_for(node.set_data_value(data), REQUEST_TIMEOUT)
         except Exception as exc:
@@ -189,6 +209,7 @@ def _call(operation, *args, **kwargs):
 
 
 namespace = partial(_call, Sessions.namespace)
+variant_type = partial(_call, Sessions.variant_type)
 read = partial(_call, Sessions.read)
 write = partial(_call, Sessions.write)
 

@@ -7,6 +7,8 @@ class Instance:
         # Full AML path (e.g. ".../ProcessValueOut") used to classify parameter nodes in UI.
         self.ref_base_system_unit_path = None
         self.data_assembly_path = None
+        self.parameter_class = None  # resolved assembly, independent of the service role
+        self.invalid_limits = []
         # A service or procedure link and its underlying assembly have distinct IDs.
         self.element_id = None
         self.element_name = None

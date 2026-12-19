@@ -17,6 +17,12 @@ class Signal:
     channel: str = "V"
     access: int = 1
     node: str = ""
+    assembly: str = ""
+    limits: tuple = ()
+
+
+PARAM_FLAGS = ("Sync StateChannel StateAutOp StateOpOp StateAutAct StateOpAct StateOffAct "
+               "SrcChannel SrcExtOp SrcExtAct SrcIntAct ApplyEn ApplyExt ApplyOp").split()
 
 
 def _attribute(parent, name, value):
@@ -81,12 +87,15 @@ def write_module(tmp_path, name, procedures, *, endpoint="opc.tcp://127.0.0.1:49
 
     for signal in signals:
         kind = {"Text": "StringView", "VOut": "DIntServParam"}.get(signal.channel, "AnaView")
-        item = instance(signal.name, kind)
+        item = instance(signal.name, signal.assembly or kind)
         address = signal.node or f"Bench.{signal.name}.{signal.channel}"
         bind(item, signal.channel, address, signal.access)
         if signal.kind == "ProcedureParameter":
-            for key in ("StateAutOp", "VExt", "ApplyExt"):
-                bind(item, key, f"Bench.{signal.name}.{key}", 3)
+            for key in [*PARAM_FLAGS, "VExt", "VOp", "VReq"]:
+                access = 3 if key.endswith(("Op", "Ext")) else 1
+                bind(item, key, f"Bench.{signal.name}.{key}", access)
+            for key, default in signal.limits:
+                bind(item, key, f"Bench.{signal.name}.{key}", 1, default)
 
     path = tmp_path / f"{name}.aml"
     ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
@@ -154,7 +163,7 @@ def write_recipe(tmp_path, steps, assignments=()):
         element = ET.SubElement(master, "RecipeElement")
         ET.SubElement(element, "ID").text = ref
         ET.SubElement(element, "RecipeElementType").text = kind
-        for index, parameter, value, unit in assignments:
+        for index, parameter, value, unit, *dtype in assignments:
             if index != i:
                 continue
             for parent in (formula, element):
@@ -165,7 +174,7 @@ def write_recipe(tmp_path, steps, assignments=()):
                     assignment = ET.SubElement(param, "Value")
                     ET.SubElement(assignment, "ValueString").text = value
                     ET.SubElement(assignment, "DataInterpretation").text = "Constant"
-                    ET.SubElement(assignment, "DataType").text = "integer"
+                    ET.SubElement(assignment, "DataType").text = dtype[0] if dtype else "integer"
                     ET.SubElement(assignment, "UnitOfMeasure").text = unit
 
     for i, condition in enumerate(["True", *(s[2] for s in steps)], 1):

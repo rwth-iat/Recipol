@@ -77,6 +77,8 @@ def _resolve_param_interfaces(inst_node, inst, interfaces_by_id):
         )
         access = interface.find(f"{NAMESPACE}Attribute[@Name='Access']")
         inst.paramElem[channel]["ID"] = _value_or_default(identifier)
+        if channel in ("VUnit", "VMin", "VMax") and not inst.paramElem[channel]["ID"]:
+            inst.invalid_limits.append(channel)
         inst.paramElem[channel]["Access"] = _parse_access(
             _value_or_default(access)
         )
@@ -148,6 +150,8 @@ def _read_limit(attr, inst, interfaces, warn):
     default = (attr.findtext(f"{NAMESPACE}DefaultValue") or "").strip()
     value = (attr.findtext(f"{NAMESPACE}Value") or "").strip()
     is_link = value in interfaces or attr.get("AttributeDataType", "").split(":")[-1] == "IDREF"
+    if is_link and value and value not in interfaces:
+        inst.invalid_limits.append(name)
     raw = default or (None if is_link else value)
     if not raw or (not value and raw in interfaces):
         return
@@ -156,6 +160,7 @@ def _read_limit(attr, inst, interfaces, warn):
         if not math.isfinite(number):
             raise ValueError
     except (ValueError, OverflowError):
+        inst.invalid_limits.append(name)
         warn(f"{inst.name}: invalid static {name} {raw!r}, ignored")
         return
     if name == "VUnit":
@@ -185,10 +190,11 @@ def _linked_parameter(node, instances, kind, bases, warn):
     if kind:
         param.addRefBaseSystemUnitPath(node.get("RefBaseSystemUnitPath"))
         param.parameter_type = kind.rsplit("/", 1)[-1]
-    if kind == _CONFIG:
+    if param.parameter_type in ("ConfigurationParameter", "ProcedureParameter"):
         assembly = _resolve_class(base.data_assembly_path, bases)
-        value_type = _PARAMETER_TYPES.get(assembly.rsplit("/", 1)[-1])
-        if assembly and not value_type and assembly != _PARAMETER_BASE:
+        param.parameter_class = assembly.rsplit("/", 1)[-1]
+        value_type = _PARAMETER_TYPES.get(param.parameter_class)
+        if kind == _CONFIG and assembly and not value_type and assembly != _PARAMETER_BASE:
             warn(f"{node.get('Name')}: configuration RefID {ref!r} does not identify a parameter")
             return None
         if value_type:
@@ -197,6 +203,7 @@ def _linked_parameter(node, instances, kind, bases, warn):
             if value_type == "DINT":
                 for key in ("VMin", "VMax", "VSclMin", "VSclMax"):
                     param.paramElem[key]["Type"] = value_type
+    if kind == _CONFIG:
         # Keep channel defaults individually, including zero and binary values.
         param.default = next((param.paramElem[key]["Default"]
                               for key in ("VReq", "VOut", "V", "VExt", "VOp", "VInt")

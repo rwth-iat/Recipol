@@ -469,6 +469,7 @@ def parseMasterRecipe(bml:Bml, node):
         elif child.tag == f"{NAMESPACE}RecipeElement":
             # get the element
             thisElem = bml.getElement(child.findtext(f"{NAMESPACE}ID"))
+            thisElem.recipe_id = recipe_id
             thisElem.setRecipeElementType(child.findtext(f"{NAMESPACE}RecipeElementType"))
             if child.findtext(f"{NAMESPACE}RecipeElementType") == "Begin":
                 # set as initial element

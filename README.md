@@ -30,7 +30,7 @@ Recipol includes a desktop GUI based on PyQt6 and qfluentwidgets. The GUI provid
 * **Logs** – display parsing, orchestration, execution, and error messages.
 
 ## Functionalities
-- **Recipe Interface**: The sequential process execution in the modular plant is described by a master recipe, provided in the form of a BatchML file. A corresponding interface is implemented in the POL to load and process these recipes.
+- **Recipe Interface**: The sequential process execution in the modular plant is described by a master recipe, provided in the form of a BatchML file. A corresponding interface is implemented in the POL to load and process these recipes. Typed assignment and validation of recipe parameters.
 - **MTP Interface** imports the AutomationML document from a standalone file or an MTP package. Recipol extracts services, procedures, parameters, sensing and actuation interfaces, and OPC UA connectivity metadata.
 - **OPC UA Connectivity**: Communication between the POL and the PEAs (Process Equipment Assemblies) is realized via OPC UA. Each PEA hosts an OPC UA server on its respective PLC, which is accessed by the POL to enable process control. To facilitate this connectivity, an OPC UA client is implemented within the POL.
 - **Process Monitoring**: The current states of the services and signal values of the PEAs, as defined in the MTP file, are queried and continuously monitored. Additionally, an interface is provided to allow external applications — such as graphical user interfaces - to retrieve these signals.
@@ -149,40 +149,11 @@ If both recipe and MTP files are available and mapped, use **Execute Recipe** in
 
 Execution requires network access to the OPC UA servers referenced in the selected MTP files.
 
-
-
-
-## Recipe Parameter Assignments
-
-A parameter used by a `RecipeElement` can receive its value centrally in the
-`MasterRecipe/Formula` or locally in that `RecipeElement`. The complete parameter
-ID, including any prefix, associates a local reference with its Formula entry.
-
-| Formula assignment | Local assignment | Result |
-| --- | --- | --- |
-| Present | Absent | Use the Formula assignment. |
-| Absent | Present | Use the local assignment for this RecipeElement only. |
-| Present | Identical | Accept the matching assignments. |
-| Present | Different | Reject the recipe with the recipe, element, parameter ID and conflicting fields. |
-| Absent | Absent | Reject an unresolved parameter reference. |
-
-Each assignment must contain one `Value` with one `ValueString`, `DataType`,
-`UnitOfMeasure` and `DataInterpretation`. An empty unit is allowed for dimensionless
-parameters; the other fields must not be empty. When both sources assign a value,
-these four fields are compared as exact text: numeric spellings and different
-units are not automatically converted. For example, `15` and `015` are treated as
-different assignments. This check does not add expression evaluation or validate
-values against the MTP data type or limits.
-
-The same parameter ID may have different local values in different RecipeElements
-when there is no central assignment. IDs must be unique within the Formula and
-within each RecipeElement. Assignment errors are raised during parsing, before
-recipe execution starts.
-
 ## Troubleshooting
 - **Schema validation fails**: Confirm `Schemas/AllSchemas.xsd` matches the B2MML/BatchML version of the recipe to be executed. Update the schema bundle if needed.
 - **OPC UA writes rejected**: Check the endpoint, namespace URI and node address in the selected MTP against the server. Recipe execution resolves each URI on its own connection and includes the endpoint and NodeId in communication errors.
-- **Missing parameter IDs**: Ensure the parameter IDs in your recipe align with those exposed by the MTP procedure. Values and units must be compatible with that procedure; the current execution path does not convert units or validate MTP limits.
+- **Missing parameter IDs** – Check the selected procedure, its parameter UUIDs, the declared data types, units and MTP limits.
+  
 ## Current Status
 
 Recipol is a research prototype. It demonstrates how standardized recipes according to ISA-88 can be interpreted and executed on modular plant using MTP and the CSS Model.
@@ -196,6 +167,7 @@ The implementation is still under development. Interfaces, data structures, and 
 * Complex transition logic may require additional implementation, e.g., using a `timer`.
 * Execution requires reachable OPC UA servers and valid MTP communication metadata.
 * The software is intended as a research prototype, not as a certified industrial control system.
+* PEAs that update VOut only during Starting cannot execute changed parameter values.
 
 ## Possible Extensions
 

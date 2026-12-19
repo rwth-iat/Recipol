@@ -11,7 +11,9 @@ if importlib.util.find_spec("asyncua") is None:
     asyncua.__spec__ = importlib.machinery.ModuleSpec("asyncua", loader=None)
     asyncua.Client = object
     asyncua.ua = SimpleNamespace(
-        VariantType=SimpleNamespace(),
+        VariantType=SimpleNamespace(**{
+            name: SimpleNamespace(name=name) for name in ("Int16", "Int32", "Float", "Boolean")
+        }),
         DataValue=object,
         Variant=object,
     )

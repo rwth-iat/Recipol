@@ -77,8 +77,19 @@ def test_config_does_not_enter_recipe_or_recording(tmp_path):
     aml = configured(tmp_path, {"VOut": 4})
     recipe = write_recipe(tmp_path, [("Move", "Align", "Step Move is Completed")],
                           [(1, "Flint/Delay", "9", "minute")])
-    plan, _ = control.build_execution_procedure([recipe], [write_package(aml)])
-    assert len(plan[2]["bml"].getParameter()) == 1
+    package = write_package(aml)
+    parsed = control.bml.main(input_file=recipe)
+    assert len(parsed[2].getParameter()) == 1
+    with pytest.raises(ValueError, match="expected one ProcedureParameter"):
+        control.build_execution_procedure([recipe], [package])
+    # Keep the same definition in Formula, without an illegal execution request.
+    tree = ET.parse(recipe)
+    element = tree.find(".//{*}RecipeElement/{*}Parameter/..")
+    element.remove(element.find("{*}Parameter"))
+    assert len(tree.findall(".//{*}Formula/{*}Parameter")) == 1
+    tree.write(recipe)
+    plan, _ = control.build_execution_procedure([recipe], [package])
+    assert plan[2]["bml"].getParameter() == []
     assert plan[2]["params"] == []
     manager = OpcUaRecordingManager(procedure=plan, recipe_files=[recipe], logger=None,
                                     output_path=tmp_path / "out.csv")
